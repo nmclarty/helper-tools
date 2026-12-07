@@ -44,19 +44,21 @@ class SnapshotManager:
     """Manages a collection of ZFS snapshots, creating and then cleaning them up when finished."""
 
     def __init__(self, zpool: ZpoolConfig):
+        # mount parents before children and unmount in reverse order
+        datasets = sorted(zpool.datasets, key=lambda name: len(Path(name).parts))
         self.snapshots = [
-            Snapshot(name, zpool.name, zpool.directory) for name in zpool.datasets
+            Snapshot(name, zpool.name, zpool.directory) for name in datasets
         ]
 
     def __enter__(self):
         # leftovers from an interrupted run
-        for s in self.snapshots:
+        for s in reversed(self.snapshots):
             s.cleanup()
         return self
 
     def __exit__(self, exc_type, exc_value, exc_tb) -> None:
         failed = []
-        for s in self.snapshots:
+        for s in reversed(self.snapshots):
             try:
                 s.cleanup()
             except CalledProcessError as e:
