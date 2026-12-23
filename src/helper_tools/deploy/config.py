@@ -57,7 +57,7 @@ class ApplyConfig(BaseModel):
     signers_file: Path = Field(description="ssh-keygen allowed_signers file")
     state_dir: Path = Field(
         description="where the last applied manifest is recorded",
-        default=Path("/var/lib/nixos-upgrade"),
+        default=Path("/var/lib/deploy"),
     )
     reboot_window: RebootWindow = RebootWindow()
     lock: LockConfig | None = None
@@ -65,7 +65,7 @@ class ApplyConfig(BaseModel):
 
 class WatchConfig(BaseModel):
     host: str = Field(description="host whose manifest to watch")
-    unit: str = Field(description="unit to start", default="nixos-upgrade.service")
+    unit: str = Field(description="unit to start", default="deploy.service")
 
 
 class PublishConfig(BaseModel):

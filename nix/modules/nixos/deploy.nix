@@ -151,7 +151,7 @@ in
   config = lib.mkMerge [
     (mkIf cfg.enable {
       systemd.services = {
-        nixos-upgrade = {
+        deploy = {
           description = "Upgrade to the latest signed deploy manifest";
           # this unit runs switch-to-configuration, so restarting or stopping it
           # during a switch would kill the switch
@@ -171,15 +171,15 @@ in
           serviceConfig = {
             Type = "oneshot";
             ExecStart = "${helper-tools} deploy apply";
-            StateDirectory = "nixos-upgrade";
+            StateDirectory = "deploy";
             # oneshot units otherwise never time out; this leaves room to wait for the lock
             TimeoutStartSec = "2h";
           };
           # the watch starts it right away; this catches missed manifests and staged kernel changes
           startAt = "hourly";
         };
-        nixos-upgrade-watch = {
-          description = "Start nixos-upgrade when a new deploy manifest is published";
+        deploy-watch = {
+          description = "Start deploy when a new deploy manifest is published";
           wantedBy = [ "multi-user.target" ];
           wants = [ "network-online.target" ];
           after = [ "network-online.target" ];
@@ -192,7 +192,7 @@ in
           };
         };
       };
-      systemd.timers.nixos-upgrade.timerConfig = {
+      systemd.timers.deploy.timerConfig = {
         RandomizedDelaySec = "5m";
         # run at next boot if the host was off at the scheduled time
         Persistent = true;
