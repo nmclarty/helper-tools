@@ -4,7 +4,15 @@ from nats.js import JetStreamContext
 from nats.js.errors import BucketNotFoundError
 from nats.js.kv import KeyValue
 
-from .config import LOCK_TTL, LOCKS, MANIFESTS, STATUS, Connection, PublishConfig
+from .config import (
+    LOCK_TTL,
+    LOCKS,
+    MANIFESTS,
+    PAUSES,
+    STATUS,
+    Connection,
+    PublishConfig,
+)
 from .manifest import Manifest
 
 logger = logging.getLogger(__name__)
@@ -32,5 +40,6 @@ async def publish(connection: Connection, config: PublishConfig) -> None:
         # after the manifests, so a server not yet allowing these still gets them out
         await bucket(js, STATUS)
         await bucket(js, LOCKS, ttl=LOCK_TTL)
+        await bucket(js, PAUSES)
     finally:
         await nc.close()

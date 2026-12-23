@@ -1,10 +1,12 @@
 import logging
 import sys
 
-from pydantic_settings import CliSubCommand, get_subcommand
+from pydantic import BaseModel, Field
+from pydantic_settings import CliPositionalArg, CliSubCommand, get_subcommand
 
 from .apply import apply
 from .config import ApplyConfig, Connection, PublishConfig, WatchConfig
+from .control import ControlError, pause, resume, show_status
 from .manifest import ManifestError
 from .publish import publish
 from .watch import watch
@@ -24,7 +26,7 @@ class Apply(ApplyConfig):
 
 
 class Watch(WatchConfig):
-    """Start the upgrade unit whenever a new manifest is published"""
+    """Start the upgrade unit whenever the host's manifest or pause changes"""
 
     async def run(self, connection: Connection) -> None:
         await watch(connection, self)
@@ -40,12 +42,47 @@ class Publish(PublishConfig):
         await publish(connection, self)
 
 
+class Status(BaseModel):
+    """Show what each host last did"""
+
+    follow: bool = Field(description="keep printing new reports", default=False)
+
+    async def run(self, connection: Connection) -> None:
+        await show_status(connection, self.follow)
+
+
+class Pause(BaseModel):
+    """Stop a host, or all of them, from upgrading"""
+
+    target: CliPositionalArg[str] = Field(description="host to pause, or all")
+    reason: str = Field(description="shown in status", default="")
+
+    async def run(self, connection: Connection) -> None:
+        await pause(connection, self.target, self.reason)
+
+
+class Resume(BaseModel):
+    """Let a paused host, or all of them, upgrade again"""
+
+    target: CliPositionalArg[str] = Field(description="host to resume, or all")
+
+    async def run(self, connection: Connection) -> None:
+        await resume(connection, self.target)
+
+
 class Deploy(Connection):
     """Upgrade hosts to signed deploy manifests published in NATS"""
 
     apply: CliSubCommand[Apply]
     watch: CliSubCommand[Watch]
     publish: CliSubCommand[Publish]
+    status: CliSubCommand[Status]
+    pause: CliSubCommand[Pause]
+    resume: CliSubCommand[Resume]
 
     async def cli_cmd(self) -> None:
-        await get_subcommand(self).run(self)
+        try:
+            await get_subcommand(self).run(self)
+        except ControlError as e:
+            logger.error(e)
+            sys.exit(1)

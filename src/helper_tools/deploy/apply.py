@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from .config import LOCKS, MANIFESTS, STATUS, ApplyConfig, Connection, LockConfig, run
 from .manifest import Manifest
+from .pause import find_pause
 
 logger = logging.getLogger(__name__)
 
@@ -111,12 +112,16 @@ class Lock:
             await asyncio.sleep(READY_RETRY)
 
 
-async def upgrade(config: ApplyConfig, manifest: Manifest, lock: Lock) -> str:
+async def upgrade(
+    config: ApplyConfig, manifest: Manifest, lock: Lock, paused: bool
+) -> str:
     new = manifest.system
     if new == os.path.realpath("/run/current-system"):
         # a host that rebooted into this system still holds the lock
         await lock.release()
         return "current"
+    if paused:
+        return "paused"
 
     # setting the profile again would add a generation each run
     staged = new == os.path.realpath(PROFILE)
@@ -150,9 +155,13 @@ async def apply(connection: Connection, config: ApplyConfig) -> None:
         entry = await (await js.key_value(MANIFESTS)).get(config.host)
         manifest = await Manifest.verify(entry.value or b"", config.signers_file)
         manifest.check(config.host, read_issued(config.state_dir))
-        result = await upgrade(config, manifest, await Lock.open(js, config))
+        pause = await find_pause(js, config.host)
+        lock = await Lock.open(js, config)
+        result = await upgrade(config, manifest, lock, paused=pause is not None)
+        if result == "paused":
+            message = pause
         write_issued(config.state_dir, manifest.issued)
-        logger.info("%s: %s", result, manifest.system)
+        logger.info("%s: %s", result, message or manifest.system)
     except Exception as e:
         message = str(e)
         raise

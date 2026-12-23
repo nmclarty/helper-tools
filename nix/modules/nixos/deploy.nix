@@ -28,8 +28,9 @@ let
     "deploy"
     "deploy-status"
     "deploy-lock"
+    "deploy-pause"
   ];
-  # each host reads and watches only its own manifest, and writes only its own status and lock group
+  # each host reads and watches only its own manifest and pauses, and writes only its own status and lock group
   hostUser = name: host: {
     nkey = host.publicKey;
     permissions = {
@@ -38,6 +39,9 @@ let
         "$JS.API.DIRECT.GET.KV_deploy.$KV.deploy.${name}"
         "$JS.API.STREAM.INFO.KV_deploy-status"
         "$KV.deploy-status.${name}"
+        "$JS.API.STREAM.INFO.KV_deploy-pause"
+        "$JS.API.DIRECT.GET.KV_deploy-pause.$KV.deploy-pause.${name}"
+        "$JS.API.DIRECT.GET.KV_deploy-pause.$KV.deploy-pause.all"
       ]
       ++ lib.optionals (host.lockGroup != null) [
         "$JS.API.STREAM.INFO.KV_deploy-lock"
@@ -47,7 +51,27 @@ let
       subscribe = [
         "_INBOX.>"
         "$KV.deploy.${name}"
+        "$KV.deploy-pause.${name}"
+        "$KV.deploy-pause.all"
       ];
+    };
+  };
+  # reads whole buckets through watches, which are ordered consumers
+  readBucket = bucket: [
+    "$JS.API.STREAM.INFO.KV_${bucket}"
+    "$JS.API.DIRECT.GET.KV_${bucket}.>"
+    "$JS.API.CONSUMER.CREATE.KV_${bucket}"
+    "$JS.API.CONSUMER.CREATE.KV_${bucket}.>"
+    "$JS.API.CONSUMER.INFO.KV_${bucket}.*"
+    "$JS.API.CONSUMER.DELETE.KV_${bucket}.*"
+    "$JS.FC.KV_${bucket}.>"
+  ];
+  # sees status and pauses hosts, but can't change what they run
+  operatorUser = key: {
+    nkey = key;
+    permissions = {
+      publish = readBucket "deploy-status" ++ readBucket "deploy-pause" ++ [ "$KV.deploy-pause.>" ];
+      subscribe = [ "_INBOX.>" ];
     };
   };
   publisherUser = {
@@ -145,6 +169,11 @@ in
         default = { };
         description = "Hosts whose agents may connect, by host name.";
       };
+      operatorKeys = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "Public nkeys that may read status, and pause and resume hosts.";
+      };
     };
   };
 
@@ -202,7 +231,11 @@ in
       services.nats = {
         enable = true;
         jetstream = true;
-        settings.authorization.users = [ publisherUser ] ++ lib.mapAttrsToList hostUser cfg.server.hosts;
+        settings.authorization.users = [
+          publisherUser
+        ]
+        ++ lib.mapAttrsToList hostUser cfg.server.hosts
+        ++ map operatorUser cfg.server.operatorKeys;
       };
     })
   ];
