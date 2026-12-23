@@ -25,7 +25,13 @@ let
   overlay = lib.composeManyExtensions [
     pyproject-build-systems.overlays.wheel
     (workspace.mkPyprojectOverlay { sourcePreference = "wheel"; })
-    (_: prev: { helper-tools = prev.helper-tools.overrideAttrs { inherit src; }; })
+    (final: prev: {
+      helper-tools = prev.helper-tools.overrideAttrs { inherit src; };
+      # only published as an sdist, which doesn't declare its build system
+      nkeys = prev.nkeys.overrideAttrs (old: {
+        nativeBuildInputs = old.nativeBuildInputs ++ final.resolveBuildSystem { setuptools = [ ]; };
+      });
+    })
   ];
   pythonSet =
     (pkgs.callPackage pyproject-nix.build.packages { inherit python; }).overrideScope

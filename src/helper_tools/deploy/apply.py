@@ -1,0 +1,164 @@
+import asyncio
+import logging
+import os
+import time
+from datetime import datetime
+from pathlib import Path
+
+from nats.js import JetStreamContext
+from nats.js.errors import KeyWrongLastSequenceError, NotFoundError
+from nats.js.kv import KeyValue
+from pydantic import BaseModel
+
+from .config import LOCKS, MANIFESTS, STATUS, ApplyConfig, Connection, LockConfig, run
+from .manifest import Manifest
+
+logger = logging.getLogger(__name__)
+
+PROFILE = Path("/nix/var/nix/profiles/system")
+KERNEL = ("initrd", "kernel", "kernel-modules")
+LOCK_RETRY = 30
+READY_TIMEOUT = 600
+READY_RETRY = 10
+
+
+class Status(BaseModel):
+    result: str
+    message: str = ""
+    manifest: Manifest | None
+    time: int
+
+
+def read_issued(state_dir: Path) -> int:
+    path = state_dir / "issued"
+    # a corrupt file raises, so the rollback check fails closed
+    return int(path.read_text()) if path.exists() else 0
+
+
+def write_issued(state_dir: Path, issued: int) -> None:
+    # renamed into place, so a crash can't leave the file empty
+    tmp = state_dir / "issued.tmp"
+    tmp.write_text(f"{issued}\n")
+    tmp.replace(state_dir / "issued")
+
+
+def kernel_changed() -> bool:
+    return any(
+        os.readlink(f"/run/booted-system/{part}") != os.readlink(PROFILE / part)
+        for part in KERNEL
+    )
+
+
+class Lock:
+    """Lets one host of a group switch at a time, or does nothing for a host
+    without a group. The bucket's TTL frees a lock its holder never released."""
+
+    def __init__(self, kv: KeyValue | None, config: LockConfig | None, host: str):
+        self.kv = kv
+        self.config = config
+        self.host = host.encode()
+
+    @classmethod
+    async def open(cls, js: JetStreamContext, config: ApplyConfig) -> Lock:
+        kv = await js.key_value(LOCKS) if config.lock else None
+        return cls(kv, config.lock, config.host)
+
+    async def entry(self) -> KeyValue.Entry | None:
+        try:
+            return await self.kv.get(self.config.group)
+        except NotFoundError:
+            return None
+
+    async def acquire(self) -> None:
+        if self.kv is None:
+            return
+        while True:
+            try:
+                await self.kv.create(self.config.group, self.host)
+                return
+            except KeyWrongLastSequenceError:
+                pass
+            entry = await self.entry()
+            # an earlier run of this host took it, then rebooted or failed
+            if entry and entry.value == self.host:
+                return
+            logger.info(
+                "Waiting for %s to finish upgrading", entry and entry.value.decode()
+            )
+            await asyncio.sleep(LOCK_RETRY)
+
+    async def release(self) -> None:
+        """Release the lock once this host is healthy, if it holds it."""
+        if self.kv is None:
+            return
+        entry = await self.entry()
+        if not entry or entry.value != self.host:
+            return
+        await self.wait_ready()
+        # only this revision, so an expired lock another host took stays theirs
+        await self.kv.delete(self.config.group, last=entry.revision)
+
+    async def wait_ready(self) -> None:
+        command = self.config.ready_command
+        if command is None:
+            return
+        deadline = time.monotonic() + READY_TIMEOUT
+        while (await run(*command)).returncode != 0:
+            if time.monotonic() > deadline:
+                raise TimeoutError(
+                    f"not ready after {READY_TIMEOUT}s: {' '.join(command)}"
+                )
+            await asyncio.sleep(READY_RETRY)
+
+
+async def upgrade(config: ApplyConfig, manifest: Manifest, lock: Lock) -> str:
+    new = manifest.system
+    if new == os.path.realpath("/run/current-system"):
+        # a host that rebooted into this system still holds the lock
+        await lock.release()
+        return "current"
+
+    # setting the profile again would add a generation each run
+    staged = new == os.path.realpath(PROFILE)
+    if not staged:
+        # fetches the closure, which needs no lock
+        await run("nix-env", "--profile", str(PROFILE), "--set", new, check=True)
+    switch = f"{new}/bin/switch-to-configuration"
+
+    if not kernel_changed():
+        await lock.acquire()
+        await run(switch, "switch", check=True)
+        await lock.release()
+        return "switched"
+    if datetime.now().time() not in config.reboot_window:
+        if not staged:
+            await run(switch, "boot", check=True)
+        return "staged"
+    # released by the run after the reboot, once the host is healthy
+    await lock.acquire()
+    await run(switch, "boot", check=True)
+    await run("shutdown", "-r", "+1", check=True)
+    return "rebooting"
+
+
+async def apply(connection: Connection, config: ApplyConfig) -> None:
+    nc = await connection.connect()
+    js = nc.jetstream()
+    status = await js.key_value(STATUS)
+    manifest, result, message = None, "failed", ""
+    try:
+        entry = await (await js.key_value(MANIFESTS)).get(config.host)
+        manifest = await Manifest.verify(entry.value or b"", config.signers_file)
+        manifest.check(config.host, read_issued(config.state_dir))
+        result = await upgrade(config, manifest, await Lock.open(js, config))
+        write_issued(config.state_dir, manifest.issued)
+        logger.info("%s: %s", result, manifest.system)
+    except Exception as e:
+        message = str(e)
+        raise
+    finally:
+        report = Status(
+            result=result, message=message, manifest=manifest, time=int(time.time())
+        )
+        await status.put(config.host, report.model_dump_json().encode())
+        await nc.close()
