@@ -71,8 +71,6 @@ class SnapshotManager:
     def create(self) -> None:
         # one command, so all datasets are snapshotted atomically
         run_cmd(["zfs", "snapshot", *(s.name for s in self.snapshots)])
-        # create long-term snapshots for local recovery
-        run_cmd(["systemctl", "start", "sanoid.service"])
 
     def mount(self) -> None:
         for s in self.snapshots:

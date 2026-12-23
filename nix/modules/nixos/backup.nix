@@ -11,7 +11,6 @@ let
     mkOption
     types
     mkIf
-    mkForce
     ;
   cfg = config.services.helper-tools.backup;
   helper-tools = "${flake.packages.${pkgs.stdenv.hostPlatform.system}.default}/bin/helper-tools";
@@ -48,6 +47,24 @@ in
           description = "A list of zfs datasets that will be backed up.";
         };
       };
+      retain = {
+        datasets = mkOption {
+          type = with types; listOf str;
+          default = [ ];
+          example = [ "zroot/nixos" ];
+          description = "Datasets, including their pool, to keep daily and weekly local snapshots of.";
+        };
+        daily = mkOption {
+          type = types.ints.positive;
+          default = 7;
+          description = "The number of daily snapshots to keep.";
+        };
+        weekly = mkOption {
+          type = types.ints.positive;
+          default = 4;
+          description = "The number of weekly snapshots to keep.";
+        };
+      };
     };
   };
 
@@ -55,8 +72,6 @@ in
     systemd = {
       tmpfiles.rules = [ "d ${cfg.settings.zpool.directory}" ];
       services = {
-        # otherwise starting sanoid with systemd won't wait for completion
-        sanoid.serviceConfig.Type = "oneshot";
         backup = {
           description = "Snapshot disks and backup";
           restartIfChanged = false;
@@ -82,16 +97,12 @@ in
           };
         };
       };
-      timers = {
-        # since we're triggering sanoid manually, disable its timer
-        sanoid.enable = mkForce false;
-        backup = {
-          enable = true;
-          wantedBy = [ "timers.target" ];
-          timerConfig = {
-            OnCalendar = cfg.interval;
-            Persistent = true;
-          };
+      timers.backup = {
+        enable = true;
+        wantedBy = [ "timers.target" ];
+        timerConfig = {
+          OnCalendar = cfg.interval;
+          Persistent = true;
         };
       };
     };
