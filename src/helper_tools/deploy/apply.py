@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import time
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -21,6 +22,10 @@ KERNEL = ("initrd", "kernel", "kernel-modules")
 LOCK_RETRY = 30
 READY_TIMEOUT = 600
 READY_RETRY = 10
+
+
+# records progress in the host's status, as a result and optional message
+Report = Callable[..., Awaitable[None]]
 
 
 class Status(BaseModel):
@@ -54,15 +59,22 @@ class Lock:
     """Lets one host of a group switch at a time, or does nothing for a host
     without a group. The bucket's TTL frees a lock its holder never released."""
 
-    def __init__(self, kv: KeyValue | None, config: LockConfig | None, host: str):
+    def __init__(
+        self,
+        kv: KeyValue | None,
+        config: LockConfig | None,
+        host: str,
+        report: Report,
+    ):
         self.kv = kv
         self.config = config
         self.host = host.encode()
+        self.report = report
 
     @classmethod
-    async def open(cls, js: JetStreamContext, config: ApplyConfig) -> Lock:
+    async def open(cls, js: JetStreamContext, config: ApplyConfig, report: Report):
         kv = await js.key_value(LOCKS) if config.lock else None
-        return cls(kv, config.lock, config.host)
+        return cls(kv, config.lock, config.host, report)
 
     async def entry(self) -> KeyValue.Entry | None:
         try:
@@ -73,6 +85,7 @@ class Lock:
     async def acquire(self) -> None:
         if self.kv is None:
             return
+        holder = None
         while True:
             try:
                 await self.kv.create(self.config.group, self.host)
@@ -83,9 +96,10 @@ class Lock:
             # an earlier run of this host took it, then rebooted or failed
             if entry and entry.value == self.host:
                 return
-            logger.info(
-                "Waiting for %s to finish upgrading", entry and entry.value.decode()
-            )
+            if entry and entry.value != holder:
+                holder = entry.value
+                logger.info("Waiting for %s to finish upgrading", holder.decode())
+                await self.report("waiting", f"waiting for {holder.decode()}")
             await asyncio.sleep(LOCK_RETRY)
 
     async def release(self) -> None:
@@ -113,7 +127,7 @@ class Lock:
 
 
 async def upgrade(
-    config: ApplyConfig, manifest: Manifest, lock: Lock, paused: bool
+    config: ApplyConfig, manifest: Manifest, lock: Lock, paused: bool, report: Report
 ) -> str:
     new = manifest.system
     if new == os.path.realpath("/run/current-system"):
@@ -122,6 +136,7 @@ async def upgrade(
         return "current"
     if paused:
         return "paused"
+    await report("applying")
 
     # setting the profile again would add a generation each run
     staged = new == os.path.realpath(PROFILE)
@@ -151,13 +166,20 @@ async def apply(connection: Connection, config: ApplyConfig) -> None:
     js = nc.jetstream()
     status = await js.key_value(STATUS)
     manifest, result, message = None, "failed", ""
+
+    async def report(result: str, message: str = "") -> None:
+        record = Status(
+            result=result, message=message, manifest=manifest, time=int(time.time())
+        )
+        await status.put(config.host, record.model_dump_json().encode())
+
     try:
         entry = await (await js.key_value(MANIFESTS)).get(config.host)
         manifest = await Manifest.verify(entry.value or b"", config.signers_file)
         manifest.check(config.host, read_issued(config.state_dir))
         pause = await find_pause(js, config.host)
-        lock = await Lock.open(js, config)
-        result = await upgrade(config, manifest, lock, paused=pause is not None)
+        lock = await Lock.open(js, config, report)
+        result = await upgrade(config, manifest, lock, pause is not None, report)
         if result == "paused":
             message = pause
         write_issued(config.state_dir, manifest.issued)
@@ -166,8 +188,5 @@ async def apply(connection: Connection, config: ApplyConfig) -> None:
         message = str(e)
         raise
     finally:
-        report = Status(
-            result=result, message=message, manifest=manifest, time=int(time.time())
-        )
-        await status.put(config.host, report.model_dump_json().encode())
+        await report(result, message)
         await nc.close()
