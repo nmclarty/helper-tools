@@ -41,7 +41,7 @@ class Connection(BaseModel):
 
     async def connect(self, **kwargs) -> Client:
         if self.seed is not None:
-            kwargs["nkeys_seed_str"] = self.seed.get_secret_value()
+            kwargs["nkeys_seed_str"] = self.seed.get_secret_value().strip()
         else:
             kwargs["nkeys_seed"] = str(self.seed_file)
         return await nats.connect(self.nats_url, connect_timeout=10, **kwargs)

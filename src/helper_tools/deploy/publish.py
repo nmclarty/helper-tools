@@ -3,6 +3,7 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from subprocess import CalledProcessError
 
 from nats.js import JetStreamContext
 from nats.js.errors import BucketNotFoundError
@@ -41,7 +42,8 @@ async def check_substituter(substituter: str, systems: list[str]) -> None:
     )
     if result.returncode != 0:
         raise PublishError(
-            f"systems missing from {substituter}: {result.stderr.decode().strip()}"
+            f"couldn't confirm the systems are in {substituter}: "
+            f"{result.stderr.decode().strip()}"
         )
 
 
@@ -58,15 +60,19 @@ def signing_key(config: PublishConfig) -> Iterator[Path]:
 
 
 async def publish(connection: Connection, config: PublishConfig) -> None:
-    if config.substituter is not None:
+    # path-info with no paths checks the flake in the current directory instead
+    if config.substituter is not None and config.systems:
         await check_substituter(config.substituter, list(config.systems.values()))
-    with signing_key(config) as key:
-        signed = {
-            host: await Manifest(
-                host=host, system=system, rev=config.rev, issued=config.issued
-            ).sign(key)
-            for host, system in config.systems.items()
-        }
+    try:
+        with signing_key(config) as key:
+            signed = {
+                host: await Manifest(
+                    host=host, system=system, rev=config.rev, issued=config.issued
+                ).sign(key)
+                for host, system in config.systems.items()
+            }
+    except CalledProcessError as e:
+        raise PublishError(f"signing failed: {e.stderr.decode().strip()}") from e
     nc = await connection.connect()
     try:
         js = nc.jetstream()
