@@ -25,6 +25,8 @@ READY_TIMEOUT = 600
 READY_RETRY = 10
 # seconds between health checks after a switch, so restarting units can settle
 HEALTH_DELAYS = (15, 30, 60, 120)
+# switch-to-configuration's 4 means the switch happened but some units failed
+SWITCHED = (0, 4)
 
 
 class Status(BaseModel):
@@ -147,18 +149,21 @@ class Lock:
         while True:
             try:
                 await self.kv.create(self.config.group, self.host)
-                return
+                break
             except KeyWrongLastSequenceError:
                 pass
             entry = await self.entry()
             # an earlier run of this host took it, then rebooted or failed
             if entry and entry.value == self.host:
-                return
+                break
             if entry and entry.value != holder:
                 holder = entry.value
                 logger.info("Waiting for %s to finish upgrading", holder.decode())
                 await self.report("waiting", f"waiting for {holder.decode()}")
             await asyncio.sleep(LOCK_RETRY)
+        # otherwise the status still names the host that held the lock
+        if holder:
+            await self.report("applying")
 
     async def release(self) -> None:
         """Release the lock once this host is healthy, if it holds it."""
@@ -188,8 +193,8 @@ async def switch_to(config: ApplyConfig, new: str, old: str, attempts: Attempts)
     """Switch, and switch back if the host is unhealthy afterwards."""
     before = await failed_units()
     code = (await run(f"{new}/bin/switch-to-configuration", "switch")).returncode
-    # 4 means some units failed to start, which the health checks give time to recover
-    if code in (0, 4):
+    # the health checks give failed units time to recover
+    if code in SWITCHED:
         problems = await check_health(before, config.health_command)
     else:
         problems = [f"switch-to-configuration exited {code}"]
@@ -203,7 +208,9 @@ async def switch_to(config: ApplyConfig, new: str, old: str, attempts: Attempts)
     attempts = attempts.failed(problems)
     config.state.record_attempts(attempts)
     await set_profile(old)
-    await run(f"{old}/bin/switch-to-configuration", "switch", check=True)
+    rollback = await run(f"{old}/bin/switch-to-configuration", "switch")
+    if rollback.returncode not in SWITCHED:
+        rollback.check_returncode()
     return attempts.describe()
 
 
