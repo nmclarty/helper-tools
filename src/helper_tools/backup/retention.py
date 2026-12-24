@@ -45,14 +45,14 @@ def list_snapshots(datasets: list[str]) -> list[str]:
 def snapshot(config: RetainConfig, today: date) -> None:
     """Take today's daily and this week's weekly snapshot, unless they exist."""
     existing = set(list_snapshots(config.datasets))
-    by_pool = defaultdict(list)
+    # zfs only snapshots atomically within one pool, and one snapshot per dataset at a time
+    batches = defaultdict(list)
     for dataset in config.datasets:
         for tag in tags(today).values():
             name = f"{dataset}@{tag}"
             if name not in existing:
-                by_pool[dataset.split("/")[0]].append(name)
-    # zfs only snapshots atomically within one pool
-    for names in by_pool.values():
+                batches[dataset.split("/")[0], tag].append(name)
+    for names in batches.values():
         run_cmd(["zfs", "snapshot", *names])
 
 
