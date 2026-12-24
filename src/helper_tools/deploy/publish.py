@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from subprocess import CalledProcessError
 
+from nats.errors import Error as NatsError
 from nats.js import JetStreamContext
 from nats.js.errors import BucketNotFoundError
 from nats.js.kv import KeyValue
@@ -20,6 +21,7 @@ from .config import (
 )
 from .manifest import Manifest
 from .process import run
+from .report import render, wait_for_hosts
 
 logger = logging.getLogger(__name__)
 
@@ -84,5 +86,12 @@ async def publish(connection: Connection, config: PublishConfig) -> None:
         await bucket(js, STATUS)
         await bucket(js, LOCKS, ttl=LOCK_TTL)
         await bucket(js, PAUSES)
+        if config.wait:
+            logger.info("Waiting up to %ss for hosts to apply", config.wait)
+            try:
+                print(render(await wait_for_hosts(js, config)))
+            except NatsError as e:
+                # the manifests are out, so this only loses the report
+                logger.warning("Couldn't read host statuses: %s", e)
     finally:
         await nc.close()

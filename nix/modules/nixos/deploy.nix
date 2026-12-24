@@ -18,6 +18,7 @@ let
     };
   };
   path = [
+    pkgs.dix
     pkgs.openssh
     config.nix.package
     config.systemd.package
@@ -79,6 +80,7 @@ let
     permissions = {
       publish = [
         "$KV.deploy.>"
+        "$JS.API.DIRECT.GET.KV_deploy-status.>"
       ]
       ++ lib.concatMap (bucket: [
         "$JS.API.STREAM.CREATE.KV_${bucket}"

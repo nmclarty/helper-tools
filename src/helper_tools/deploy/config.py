@@ -104,6 +104,10 @@ class PublishConfig(BaseModel):
         description="commit time; hosts refuse manifests older than their last"
     )
     systems: dict[str, str] = Field(description="system store path of each host")
+    wait: int = Field(
+        description="seconds to wait for hosts to apply, then print a markdown report; 0 skips it",
+        default=0,
+    )
 
     @model_validator(mode="after")
     def one_signing_key(self) -> Self:

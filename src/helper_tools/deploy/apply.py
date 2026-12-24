@@ -36,15 +36,19 @@ class Status(BaseModel):
     time: int
     # when the agent switched to the running system, if it did
     switched: int | None = None
+    # dix's diff from the running system to the manifest's
+    changes: str = ""
 
 
 class Reporter:
-    """Writes this host's status; the manifest is set once it's verified."""
+    """Writes this host's status; the manifest is set once it's verified, and
+    the changes once its closure is fetched."""
 
     def __init__(self, kv: KeyValue, config: ApplyConfig) -> None:
         self.kv = kv
         self.config = config
         self.manifest: Manifest | None = None
+        self.changes = ""
 
     async def __call__(self, result: str, message: str = "") -> None:
         status = Status(
@@ -53,6 +57,7 @@ class Reporter:
             manifest=self.manifest,
             time=int(time.time()),
             switched=self.config.state.switched_at(),
+            changes=self.changes,
         )
         await self.kv.put(self.config.host, status.model_dump_json().encode())
 
@@ -83,6 +88,18 @@ async def set_profile(system: str) -> None:
             return
     # fetches the closure, which needs no lock
     await run("nix-env", "--profile", str(PROFILE), "--set", system, check=True)
+
+
+async def closure_changes(old: str, new: str) -> str:
+    result = await run(
+        *("dix", "--color", "never", "diff", old, new), capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        logger.warning("Couldn't compare closures: %s", result.stderr.strip())
+        return ""
+    changes = result.stdout.strip()
+    logger.info("%s", changes)
+    return changes
 
 
 async def failed_units() -> set[str]:
@@ -252,6 +269,7 @@ async def upgrade(
 
     already_staged = new == os.path.realpath(PROFILE)
     await set_profile(new)
+    report.changes = await closure_changes(old, new)
     if kernel_changed():
         return await reboot_into(config, new, lock, already_staged)
 
