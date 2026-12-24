@@ -16,13 +16,16 @@ from pydantic_settings import (
 )
 
 from .backup.command import Backup
+from .deploy.command import Deploy
 from .images.command import Images
 from .motd.command import Motd
 from .secret.command import Secret
 
 logger = logging.getLogger(__name__)
 err = Console(stderr=True)
-rich.traceback.install()
+# rich wraps at 80 columns without a terminal, and journald adds its own timestamps
+if sys.stderr.isatty():
+    rich.traceback.install()
 
 
 def user_config_dir() -> Path:
@@ -55,6 +58,7 @@ class Settings(BaseSettings):
     log_level: str = Field(description="logging level to use", default="INFO")
 
     backup: CliSubCommand[Backup]
+    deploy: CliSubCommand[Deploy]
     images: CliSubCommand[Images]
     motd: CliSubCommand[Motd]
     secret: CliSubCommand[Secret]
@@ -77,11 +81,17 @@ class Settings(BaseSettings):
         )
 
     def cli_cmd(self) -> None:
-        logging.basicConfig(
-            level=self.log_level,
-            format="%(message)s",
-            handlers=[RichHandler()],
-        )
+        if sys.stderr.isatty():
+            logging.basicConfig(
+                level=self.log_level,
+                format="%(message)s",
+                handlers=[RichHandler(console=err)],
+            )
+        else:
+            logging.basicConfig(
+                level=self.log_level,
+                format="%(levelname)s %(message)s",
+            )
         CliApp.run_subcommand(self)
 
 

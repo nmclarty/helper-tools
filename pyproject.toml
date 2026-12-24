@@ -1,9 +1,10 @@
 [project]
 name = "helper-tools"
-version = "3.2.2"
+version = "3.3.0"
 description = "Tools for automating/enhancing NixOS (and other) system tasks."
 requires-python = ">=3.14"
 dependencies = [
+    "nats-py[nkeys]>=2.16.0",
     "rich>=15.0.0",
     "pydantic-settings>=2.16.3",
     "psutil>=7.2.2",
