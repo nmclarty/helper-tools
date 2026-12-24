@@ -3,10 +3,10 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 
-from .config import run
+from .process import run
 
 NAMESPACE = "nixos-deploy"
-PRINCIPAL = "nixbot"
+PRINCIPAL = "deploy"
 
 
 class ManifestError(Exception):

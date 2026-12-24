@@ -1,5 +1,3 @@
-import asyncio
-import subprocess
 from datetime import time
 from pathlib import Path
 from typing import Self
@@ -7,6 +5,8 @@ from typing import Self
 import nats
 from nats.aio.client import Client
 from pydantic import BaseModel, Field, SecretStr, model_validator
+
+from .state import State
 
 # buckets publish creates, and the server module grants access to
 MANIFESTS = "deploy"
@@ -17,11 +17,6 @@ PAUSES = "deploy-pause"
 LOCK_TTL = 30 * 60
 # the pause key that covers every host
 ALL = "all"
-
-
-async def run(*args: str, **kwargs) -> subprocess.CompletedProcess:
-    # in a thread, so the NATS client keeps answering pings during long downloads
-    return await asyncio.to_thread(subprocess.run, args, **kwargs)
 
 
 class Connection(BaseModel):
@@ -82,6 +77,10 @@ class ApplyConfig(BaseModel):
         description="succeeds while the host is healthy; checked after each switch",
         default=None,
     )
+
+    @property
+    def state(self) -> State:
+        return State(self.state_dir)
 
 
 class WatchConfig(BaseModel):

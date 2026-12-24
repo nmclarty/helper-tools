@@ -108,7 +108,7 @@ in
       };
       signers_file = mkOption {
         type = types.path;
-        description = "ssh-keygen allowed_signers file; manifests must be signed by principal `nixbot` in namespace `nixos-deploy`.";
+        description = "ssh-keygen allowed_signers file; manifests must be signed by principal `deploy` in namespace `nixos-deploy`.";
       };
       reboot_window = {
         start = mkOption {

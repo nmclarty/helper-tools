@@ -2,7 +2,6 @@ import asyncio
 import logging
 import os
 import time
-from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -11,9 +10,11 @@ from nats.js.errors import KeyWrongLastSequenceError, NotFoundError
 from nats.js.kv import KeyValue
 from pydantic import BaseModel
 
-from .config import LOCKS, MANIFESTS, STATUS, ApplyConfig, Connection, LockConfig, run
+from .config import LOCKS, MANIFESTS, STATUS, ApplyConfig, Connection, LockConfig
 from .manifest import Manifest
 from .pause import find_pause
+from .process import run
+from .state import Attempts
 
 logger = logging.getLogger(__name__)
 
@@ -24,12 +25,6 @@ READY_TIMEOUT = 600
 READY_RETRY = 10
 # seconds between health checks after a switch, so restarting units can settle
 HEALTH_DELAYS = (15, 30, 60, 120)
-# hours before retrying a manifest that was rolled back; after these, give up on it
-RETRY_HOURS = (1, 2, 4)
-
-
-# records progress in the host's status, as a result and optional message
-Report = Callable[..., Awaitable[None]]
 
 
 class Status(BaseModel):
@@ -41,76 +36,23 @@ class Status(BaseModel):
     switched: int | None = None
 
 
-class Switch(BaseModel):
-    system: str
-    time: int
+class Reporter:
+    """Writes this host's status; the manifest is set once it's verified."""
 
+    def __init__(self, kv: KeyValue, config: ApplyConfig) -> None:
+        self.kv = kv
+        self.config = config
+        self.manifest: Manifest | None = None
 
-def write_state(state_dir: Path, name: str, text: str) -> None:
-    # renamed into place, so a crash can't leave the file empty
-    tmp = state_dir / f"{name}.tmp"
-    tmp.write_text(text)
-    tmp.replace(state_dir / name)
-
-
-def read_issued(state_dir: Path) -> int:
-    path = state_dir / "issued"
-    # a corrupt file raises, so the rollback check fails closed
-    return int(path.read_text()) if path.exists() else 0
-
-
-def switched_at(state_dir: Path) -> int | None:
-    try:
-        switch = Switch.model_validate_json((state_dir / "switch").read_text())
-    except OSError, ValueError:
-        # only shown in status, so a missing or corrupt file is ignored
-        return None
-    running = os.path.realpath("/run/current-system")
-    return switch.time if switch.system == running else None
-
-
-class Attempts(BaseModel):
-    """Failed attempts at one manifest, so a broken system is retried with
-    backoff and then left alone until the next manifest."""
-
-    issued: int
-    count: int = 0
-    last: int = 0
-    problems: list[str] = []
-
-    @classmethod
-    def read(cls, state_dir: Path, issued: int) -> Attempts:
-        try:
-            attempts = cls.model_validate_json((state_dir / "attempts").read_text())
-        except OSError, ValueError:
-            return cls(issued=issued)
-        # a new manifest starts over
-        return attempts if attempts.issued == issued else cls(issued=issued)
-
-    @property
-    def gave_up(self) -> bool:
-        return self.count > len(RETRY_HOURS)
-
-    def retry_at(self) -> int:
-        return self.last + RETRY_HOURS[self.count - 1] * 3600
-
-    def waiting(self) -> bool:
-        return self.count > 0 and time.time() < self.retry_at()
-
-    def failed(self, problems: list[str]) -> Attempts:
-        return Attempts(
-            issued=self.issued,
-            count=self.count + 1,
-            last=int(time.time()),
-            problems=problems,
+    async def __call__(self, result: str, message: str = "") -> None:
+        status = Status(
+            result=result,
+            message=message,
+            manifest=self.manifest,
+            time=int(time.time()),
+            switched=self.config.state.switched_at(),
         )
-
-    def describe(self) -> tuple[str, str]:
-        problems = ", ".join(self.problems)
-        if self.gave_up:
-            return "gave-up", f"{problems}; tried {self.count} times"
-        retry = datetime.fromtimestamp(self.retry_at()).strftime("%H:%M")
-        return "rolled-back", f"{problems}; retrying after {retry}"
+        await self.kv.put(self.config.host, status.model_dump_json().encode())
 
 
 def kernel_changed() -> bool:
@@ -180,7 +122,7 @@ class Lock:
         kv: KeyValue | None,
         config: LockConfig | None,
         host: str,
-        report: Report,
+        report: Reporter,
     ):
         self.kv = kv
         self.config = config
@@ -188,7 +130,7 @@ class Lock:
         self.report = report
 
     @classmethod
-    async def open(cls, js: JetStreamContext, config: ApplyConfig, report: Report):
+    async def open(cls, js: JetStreamContext, config: ApplyConfig, report: Reporter):
         kv = await js.key_value(LOCKS) if config.lock else None
         return cls(kv, config.lock, config.host, report)
 
@@ -252,53 +194,26 @@ async def switch_to(config: ApplyConfig, new: str, old: str, attempts: Attempts)
     else:
         problems = [f"switch-to-configuration exited {code}"]
     if not problems:
-        (config.state_dir / "attempts").unlink(missing_ok=True)
-        record = Switch(system=new, time=int(time.time()))
-        write_state(config.state_dir, "switch", record.model_dump_json())
+        config.state.record_switch(new)
         logger.info("Switched to %s", new)
         return "current", ""
 
     logger.error("Rolling back to %s: %s", old, ", ".join(problems))
     # recorded first, so a failed rollback still backs off
     attempts = attempts.failed(problems)
-    write_state(config.state_dir, "attempts", attempts.model_dump_json())
+    config.state.record_attempts(attempts)
     await set_profile(old)
     await run(f"{old}/bin/switch-to-configuration", "switch", check=True)
     return attempts.describe()
 
 
-async def upgrade(
-    config: ApplyConfig,
-    manifest: Manifest,
-    lock: Lock,
-    pause: str | None,
-    report: Report,
+async def reboot_into(
+    config: ApplyConfig, new: str, lock: Lock, already_staged: bool
 ) -> tuple[str, str]:
-    new = manifest.system
-    old = os.path.realpath("/run/current-system")
-    if new == old:
-        # a host that rebooted into this system still holds the lock
-        await lock.release()
-        return "current", ""
-    if pause:
-        return "paused", pause
-    attempts = Attempts.read(config.state_dir, manifest.issued)
-    if attempts.gave_up or attempts.waiting():
-        return attempts.describe()
-    await report("applying")
-
-    staged = new == os.path.realpath(PROFILE)
-    await set_profile(new)
-
-    if not kernel_changed():
-        await lock.acquire()
-        # holding the lock, so other hosts in the group wait for the health checks
-        result = await switch_to(config, new, old, attempts)
-        await lock.release()
-        return result
+    """Reboot inside the reboot window, otherwise stage the next boot."""
     switch = f"{new}/bin/switch-to-configuration"
     if datetime.now().time() not in config.reboot_window:
-        if not staged:
+        if not already_staged:
             await run(switch, "boot", check=True)
         return "staged", ""
     # released by the run after the reboot, once the host is healthy
@@ -308,30 +223,53 @@ async def upgrade(
     return "rebooting", ""
 
 
+async def upgrade(
+    config: ApplyConfig,
+    manifest: Manifest,
+    lock: Lock,
+    pause: str | None,
+    report: Reporter,
+) -> tuple[str, str]:
+    new = manifest.system
+    old = os.path.realpath("/run/current-system")
+    if new == old:
+        # a host that rebooted into this system still holds the lock
+        await lock.release()
+        return "current", ""
+    if pause:
+        return "paused", pause
+    attempts = config.state.attempts(manifest.issued)
+    if attempts.gave_up or attempts.waiting():
+        return attempts.describe()
+    await report("applying")
+
+    already_staged = new == os.path.realpath(PROFILE)
+    await set_profile(new)
+    if kernel_changed():
+        return await reboot_into(config, new, lock, already_staged)
+
+    await lock.acquire()
+    # holding the lock, so other hosts in the group wait for the health checks
+    # (a failed rollback raises, leaving the group locked until the TTL)
+    result = await switch_to(config, new, old, attempts)
+    await lock.release()
+    return result
+
+
 async def apply(connection: Connection, config: ApplyConfig) -> None:
     nc = await connection.connect()
     js = nc.jetstream()
-    status = await js.key_value(STATUS)
-    manifest, result, message = None, "failed", ""
-
-    async def report(result: str, message: str = "") -> None:
-        record = Status(
-            result=result,
-            message=message,
-            manifest=manifest,
-            time=int(time.time()),
-            switched=switched_at(config.state_dir),
-        )
-        await status.put(config.host, record.model_dump_json().encode())
-
+    report = Reporter(await js.key_value(STATUS), config)
+    result, message = "failed", ""
     try:
         entry = await (await js.key_value(MANIFESTS)).get(config.host)
         manifest = await Manifest.verify(entry.value or b"", config.signers_file)
-        manifest.check(config.host, read_issued(config.state_dir))
+        report.manifest = manifest
+        manifest.check(config.host, config.state.last_issued())
         pause = await find_pause(js, config.host)
         lock = await Lock.open(js, config, report)
         result, message = await upgrade(config, manifest, lock, pause, report)
-        write_state(config.state_dir, "issued", f"{manifest.issued}\n")
+        config.state.record_issued(manifest.issued)
         logger.info("%s: %s", result, message or manifest.system)
     except Exception as e:
         message = str(e)

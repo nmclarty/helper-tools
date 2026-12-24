@@ -49,7 +49,7 @@ class Publish(PublishConfig):
 class Status(BaseModel):
     """Show what each host last did"""
 
-    follow: bool = Field(description="keep printing new reports", default=False)
+    follow: bool = Field(description="keep the table open and updating", default=False)
 
     async def run(self, connection: Connection) -> None:
         await show_status(connection, self.follow)

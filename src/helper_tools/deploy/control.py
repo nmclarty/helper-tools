@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import socket
 import time
@@ -6,6 +7,7 @@ from nats.aio.client import Client
 from nats.js.errors import BucketNotFoundError, NotFoundError
 from nats.js.kv import KeyValue
 from rich.console import Console
+from rich.live import Live
 from rich.table import Table
 from rich.text import Text
 
@@ -29,6 +31,7 @@ COLOURS = {
 }
 # hosts apply hourly, so a report older than this means the agent isn't running
 STALE = 2 * 60 * 60
+FOLLOW_INTERVAL = 2
 
 
 class ControlError(Exception):
@@ -43,17 +46,15 @@ def ago(timestamp: int) -> str:
     return f"{seconds}s ago"
 
 
-def paused(host: str, pauses: dict[str, Pause]) -> Text | None:
+def pause_text(host: str, pauses: dict[str, Pause]) -> Text | None:
     for key in (host, ALL):
         if pause := pauses.get(key):
-            scope = "all hosts paused" if key == ALL else "paused"
-            reason = f": {pause.reason}" if pause.reason else ""
-            text = f"{scope} by {pause.by} {ago(pause.time)}{reason}"
+            text = pause.describe(key, since=ago(pause.time))
             return Text(text, style=COLOURS["paused"])
     return None
 
 
-def describe(
+def status_row(
     host: str, status: Status, pauses: dict[str, Pause], newest: int
 ) -> list[Text]:
     manifest = status.manifest
@@ -64,7 +65,7 @@ def describe(
     result = Text(status.result, style=COLOURS.get(status.result, ""))
     if status.result == "current" and status.switched:
         result.append(f" (switched {ago(status.switched)})", style="dim")
-    pause = paused(host, pauses)
+    pause = pause_text(host, pauses)
     if pause and status.result != "paused":
         result.append(", paused", style=COLOURS["paused"])
     # a paused result's message only repeats the pause
@@ -94,10 +95,17 @@ async def snapshot(kv: KeyValue) -> dict[str, bytes]:
     return values
 
 
-async def pauses(nc: Client) -> dict[str, Pause]:
+async def pause_bucket(nc: Client) -> KeyValue | None:
     try:
-        kv = await nc.jetstream().key_value(PAUSES)
+        return await nc.jetstream().key_value(PAUSES)
     except BucketNotFoundError:
+        # created by the first publish that knows about pauses
+        return None
+
+
+async def read_pauses(nc: Client) -> dict[str, Pause]:
+    kv = await pause_bucket(nc)
+    if kv is None:
         return {}
     return {
         key: Pause.model_validate_json(value)
@@ -105,33 +113,41 @@ async def pauses(nc: Client) -> dict[str, Pause]:
     }
 
 
+async def read_statuses(nc: Client) -> dict[str, Status]:
+    kv = await nc.jetstream().key_value(STATUS)
+    return {
+        key: Status.model_validate_json(value)
+        for key, value in (await snapshot(kv)).items()
+    }
+
+
+def status_table(statuses: dict[str, Status], pauses: dict[str, Pause]) -> Table:
+    # the latest manifest any host has seen, to spot hosts behind it
+    newest = max(
+        (status.manifest.issued for status in statuses.values() if status.manifest),
+        default=0,
+    )
+    table = Table("host", "status", "rev", "reported", "message")
+    for host in sorted(statuses):
+        table.add_row(*status_row(host, statuses[host], pauses, newest))
+    return table
+
+
+async def follow_status(nc: Client) -> None:
+    with Live(console=console, auto_refresh=False) as live:
+        while True:
+            table = status_table(await read_statuses(nc), await read_pauses(nc))
+            live.update(table, refresh=True)
+            await asyncio.sleep(FOLLOW_INTERVAL)
+
+
 async def show_status(connection: Connection, follow: bool) -> None:
     nc = await connection.connect()
     try:
-        # read once, so --follow shows pauses as they were at the start
-        current = await pauses(nc)
-        watcher = await (await nc.jetstream().key_value(STATUS)).watchall()
-        statuses: dict[str, Status] = {}
-        # the latest manifest any host has seen, to spot hosts behind it
-        newest = 0
-        listed = False
-        async for entry in watcher:
-            if entry is None:
-                table = Table("host", "status", "rev", "reported", "message")
-                for host in sorted(statuses):
-                    table.add_row(*describe(host, statuses[host], current, newest))
-                console.print(table)
-                listed = True
-                if not follow:
-                    break
-            elif entry.operation is None:
-                status = Status.model_validate_json(entry.value)
-                statuses[entry.key] = status
-                if status.manifest:
-                    newest = max(newest, status.manifest.issued)
-                if listed:
-                    row = describe(entry.key, status, current, newest)
-                    console.print(Text("  ").join(row))
+        if follow:
+            await follow_status(nc)
+        else:
+            console.print(status_table(await read_statuses(nc), await read_pauses(nc)))
     finally:
         await nc.close()
 
@@ -160,7 +176,7 @@ async def pause(connection: Connection, target: str, reason: str) -> None:
 async def resume(connection: Connection, target: str) -> None:
     nc = await connection.connect()
     try:
-        current = await pauses(nc)
+        current = await read_pauses(nc)
         if target not in current:
             raise ControlError(f"{target} isn't paused")
         await (await nc.jetstream().key_value(PAUSES)).delete(target)

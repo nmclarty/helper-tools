@@ -17,9 +17,9 @@ from .config import (
     STATUS,
     Connection,
     PublishConfig,
-    run,
 )
 from .manifest import Manifest
+from .process import run
 
 logger = logging.getLogger(__name__)
 

@@ -10,9 +10,11 @@ class Pause(BaseModel):
     reason: str = ""
     time: int
 
-    def describe(self, key: str) -> str:
+    def describe(self, key: str, since: str = "") -> str:
+        scope = "all hosts paused" if key == ALL else "paused"
+        when = f" {since}" if since else ""
         reason = f": {self.reason}" if self.reason else ""
-        return f"{key} paused by {self.by}{reason}"
+        return f"{scope} by {self.by}{when}{reason}"
 
 
 async def find_pause(js: JetStreamContext, host: str) -> str | None:
