@@ -2,10 +2,11 @@ import asyncio
 import subprocess
 from datetime import time
 from pathlib import Path
+from typing import Self
 
 import nats
 from nats.aio.client import Client
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr, model_validator
 
 # buckets publish creates, and the server module grants access to
 MANIFESTS = "deploy"
@@ -25,12 +26,25 @@ async def run(*args: str, **kwargs) -> subprocess.CompletedProcess:
 
 class Connection(BaseModel):
     nats_url: str = Field(description="server holding the deploy buckets")
-    seed_file: Path = Field(description="file with the nkey seed to connect with")
+    seed_file: Path | None = Field(
+        description="file with the nkey seed to connect with", default=None
+    )
+    seed: SecretStr | None = Field(
+        description="nkey seed to connect with, instead of seed_file", default=None
+    )
+
+    @model_validator(mode="after")
+    def one_seed(self) -> Self:
+        if (self.seed is None) == (self.seed_file is None):
+            raise ValueError("set one of seed and seed_file")
+        return self
 
     async def connect(self, **kwargs) -> Client:
-        return await nats.connect(
-            self.nats_url, nkeys_seed=str(self.seed_file), connect_timeout=10, **kwargs
-        )
+        if self.seed is not None:
+            kwargs["nkeys_seed_str"] = self.seed.get_secret_value()
+        else:
+            kwargs["nkeys_seed"] = str(self.seed_file)
+        return await nats.connect(self.nats_url, connect_timeout=10, **kwargs)
 
 
 class RebootWindow(BaseModel):
@@ -76,9 +90,24 @@ class WatchConfig(BaseModel):
 
 
 class PublishConfig(BaseModel):
-    signing_key: Path = Field(description="ssh private key to sign manifests with")
+    signing_key_file: Path | None = Field(
+        description="ssh private key to sign manifests with", default=None
+    )
+    signing_key: SecretStr | None = Field(
+        description="ssh private key, instead of signing_key_file", default=None
+    )
+    substituter: str | None = Field(
+        description="store that must hold every system before any is published",
+        default=None,
+    )
     rev: str = Field(description="commit the systems were built from")
     issued: int = Field(
         description="commit time; hosts refuse manifests older than their last"
     )
     systems: dict[str, str] = Field(description="system store path of each host")
+
+    @model_validator(mode="after")
+    def one_signing_key(self) -> Self:
+        if (self.signing_key is None) == (self.signing_key_file is None):
+            raise ValueError("set one of signing_key and signing_key_file")
+        return self

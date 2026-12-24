@@ -8,7 +8,7 @@ from .apply import apply
 from .config import ApplyConfig, Connection, PublishConfig, WatchConfig
 from .control import ControlError, pause, resume, show_status
 from .manifest import ManifestError
-from .publish import publish
+from .publish import PublishError, publish
 from .watch import watch
 
 logger = logging.getLogger(__name__)
@@ -39,7 +39,11 @@ class Publish(PublishConfig):
     """Sign a manifest for each host and publish it"""
 
     async def run(self, connection: Connection) -> None:
-        await publish(connection, self)
+        try:
+            await publish(connection, self)
+        except PublishError as e:
+            logger.error(e)
+            sys.exit(1)
 
 
 class Status(BaseModel):
