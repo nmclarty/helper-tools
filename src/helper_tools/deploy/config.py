@@ -64,6 +64,10 @@ class ApplyConfig(BaseModel):
     )
     reboot_window: RebootWindow = RebootWindow()
     lock: LockConfig | None = None
+    health_command: list[str] | None = Field(
+        description="succeeds while the host is healthy; checked after each switch",
+        default=None,
+    )
 
 
 class WatchConfig(BaseModel):

@@ -122,6 +122,11 @@ in
           description = "Latest time (HH:MM) to reboot for a kernel change.";
         };
       };
+      health_command = mkOption {
+        type = types.nullOr (types.listOf types.str);
+        default = null;
+        description = "Command that succeeds while the host is healthy, checked with its failed units after each switch; the host switches back if either stays unhealthy.";
+      };
       lock = mkOption {
         type = types.nullOr (
           types.submodule {
@@ -194,6 +199,7 @@ in
               signers_file
               reboot_window
               lock
+              health_command
               ;
           };
           inherit path;

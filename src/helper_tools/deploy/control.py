@@ -23,6 +23,8 @@ COLOURS = {
     "staged": "yellow",
     "rebooting": "magenta",
     "paused": "blue",
+    "rolled-back": "dark_orange",
+    "gave-up": "red",
     "failed": "red",
 }
 # hosts apply hourly, so a report older than this means the agent isn't running

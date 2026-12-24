@@ -22,6 +22,10 @@ KERNEL = ("initrd", "kernel", "kernel-modules")
 LOCK_RETRY = 30
 READY_TIMEOUT = 600
 READY_RETRY = 10
+# seconds between health checks after a switch, so restarting units can settle
+HEALTH_DELAYS = (15, 30, 60, 120)
+# hours before retrying a manifest that was rolled back; after these, give up on it
+RETRY_HOURS = (1, 2, 4)
 
 
 # records progress in the host's status, as a result and optional message
@@ -65,11 +69,106 @@ def switched_at(state_dir: Path) -> int | None:
     return switch.time if switch.system == running else None
 
 
+class Attempts(BaseModel):
+    """Failed attempts at one manifest, so a broken system is retried with
+    backoff and then left alone until the next manifest."""
+
+    issued: int
+    count: int = 0
+    last: int = 0
+    problems: list[str] = []
+
+    @classmethod
+    def read(cls, state_dir: Path, issued: int) -> Attempts:
+        try:
+            attempts = cls.model_validate_json((state_dir / "attempts").read_text())
+        except OSError, ValueError:
+            return cls(issued=issued)
+        # a new manifest starts over
+        return attempts if attempts.issued == issued else cls(issued=issued)
+
+    @property
+    def gave_up(self) -> bool:
+        return self.count > len(RETRY_HOURS)
+
+    def retry_at(self) -> int:
+        return self.last + RETRY_HOURS[self.count - 1] * 3600
+
+    def waiting(self) -> bool:
+        return self.count > 0 and time.time() < self.retry_at()
+
+    def failed(self, problems: list[str]) -> Attempts:
+        return Attempts(
+            issued=self.issued,
+            count=self.count + 1,
+            last=int(time.time()),
+            problems=problems,
+        )
+
+    def describe(self) -> tuple[str, str]:
+        problems = ", ".join(self.problems)
+        if self.gave_up:
+            return "gave-up", f"{problems}; tried {self.count} times"
+        retry = datetime.fromtimestamp(self.retry_at()).strftime("%H:%M")
+        return "rolled-back", f"{problems}; retrying after {retry}"
+
+
 def kernel_changed() -> bool:
     return any(
         os.readlink(f"/run/booted-system/{part}") != os.readlink(PROFILE / part)
         for part in KERNEL
     )
+
+
+async def set_profile(system: str) -> None:
+    """Point the system profile at a system, reusing its generation if it still
+    has one, since every generation is another boot entry."""
+    if os.path.realpath(PROFILE) == system:
+        return
+    for link in PROFILE.parent.glob(f"{PROFILE.name}-*-link"):
+        if os.path.realpath(link) == system:
+            number = link.name.split("-")[1]
+            await run(
+                "nix-env",
+                "--profile",
+                str(PROFILE),
+                "--switch-generation",
+                number,
+                check=True,
+            )
+            return
+    # fetches the closure, which needs no lock
+    await run("nix-env", "--profile", str(PROFILE), "--set", system, check=True)
+
+
+async def failed_units() -> set[str]:
+    listing = await run(
+        "systemctl",
+        "list-units",
+        "--state=failed",
+        "--plain",
+        "--no-legend",
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return {line.split()[0] for line in listing.stdout.splitlines() if line.strip()}
+
+
+async def check_health(before: set[str], command: list[str] | None) -> list[str]:
+    """Problems the switch caused that outlast restarts: none once two checks in a
+    row are clean, or what the last check found."""
+    clean = 0
+    found: list[str] = []
+    for delay in HEALTH_DELAYS:
+        await asyncio.sleep(delay)
+        found = [f"{unit} failed" for unit in sorted(await failed_units() - before)]
+        if command and (await run(*command)).returncode != 0:
+            found.append("health check failed")
+        clean = 0 if found else clean + 1
+        if clean == 2:
+            return []
+    return found
 
 
 class Lock:
@@ -143,42 +242,70 @@ class Lock:
             await asyncio.sleep(READY_RETRY)
 
 
-async def upgrade(
-    config: ApplyConfig, manifest: Manifest, lock: Lock, paused: bool, report: Report
-) -> str:
-    new = manifest.system
-    if new == os.path.realpath("/run/current-system"):
-        # a host that rebooted into this system still holds the lock
-        await lock.release()
-        return "current"
-    if paused:
-        return "paused"
-    await report("applying")
-
-    # setting the profile again would add a generation each run
-    staged = new == os.path.realpath(PROFILE)
-    if not staged:
-        # fetches the closure, which needs no lock
-        await run("nix-env", "--profile", str(PROFILE), "--set", new, check=True)
-    switch = f"{new}/bin/switch-to-configuration"
-
-    if not kernel_changed():
-        await lock.acquire()
-        await run(switch, "switch", check=True)
+async def switch_to(config: ApplyConfig, new: str, old: str, attempts: Attempts):
+    """Switch, and switch back if the host is unhealthy afterwards."""
+    before = await failed_units()
+    code = (await run(f"{new}/bin/switch-to-configuration", "switch")).returncode
+    # 4 means some units failed to start, which the health checks give time to recover
+    if code in (0, 4):
+        problems = await check_health(before, config.health_command)
+    else:
+        problems = [f"switch-to-configuration exited {code}"]
+    if not problems:
+        (config.state_dir / "attempts").unlink(missing_ok=True)
         record = Switch(system=new, time=int(time.time()))
         write_state(config.state_dir, "switch", record.model_dump_json())
         logger.info("Switched to %s", new)
+        return "current", ""
+
+    logger.error("Rolling back to %s: %s", old, ", ".join(problems))
+    # recorded first, so a failed rollback still backs off
+    attempts = attempts.failed(problems)
+    write_state(config.state_dir, "attempts", attempts.model_dump_json())
+    await set_profile(old)
+    await run(f"{old}/bin/switch-to-configuration", "switch", check=True)
+    return attempts.describe()
+
+
+async def upgrade(
+    config: ApplyConfig,
+    manifest: Manifest,
+    lock: Lock,
+    pause: str | None,
+    report: Report,
+) -> tuple[str, str]:
+    new = manifest.system
+    old = os.path.realpath("/run/current-system")
+    if new == old:
+        # a host that rebooted into this system still holds the lock
         await lock.release()
-        return "current"
+        return "current", ""
+    if pause:
+        return "paused", pause
+    attempts = Attempts.read(config.state_dir, manifest.issued)
+    if attempts.gave_up or attempts.waiting():
+        return attempts.describe()
+    await report("applying")
+
+    staged = new == os.path.realpath(PROFILE)
+    await set_profile(new)
+
+    if not kernel_changed():
+        await lock.acquire()
+        # holding the lock, so other hosts in the group wait for the health checks
+        result = await switch_to(config, new, old, attempts)
+        await lock.release()
+        return result
+    switch = f"{new}/bin/switch-to-configuration"
     if datetime.now().time() not in config.reboot_window:
         if not staged:
             await run(switch, "boot", check=True)
-        return "staged"
+        return "staged", ""
     # released by the run after the reboot, once the host is healthy
     await lock.acquire()
     await run(switch, "boot", check=True)
     await run("shutdown", "-r", "+1", check=True)
-    return "rebooting"
+    return "rebooting", ""
 
 
 async def apply(connection: Connection, config: ApplyConfig) -> None:
@@ -203,9 +330,7 @@ async def apply(connection: Connection, config: ApplyConfig) -> None:
         manifest.check(config.host, read_issued(config.state_dir))
         pause = await find_pause(js, config.host)
         lock = await Lock.open(js, config, report)
-        result = await upgrade(config, manifest, lock, pause is not None, report)
-        if result == "paused":
-            message = pause
+        result, message = await upgrade(config, manifest, lock, pause, report)
         write_state(config.state_dir, "issued", f"{manifest.issued}\n")
         logger.info("%s: %s", result, message or manifest.system)
     except Exception as e:
