@@ -33,6 +33,20 @@ class Status(BaseModel):
     message: str = ""
     manifest: Manifest | None
     time: int
+    # when the agent switched to the running system, if it did
+    switched: int | None = None
+
+
+class Switch(BaseModel):
+    system: str
+    time: int
+
+
+def write_state(state_dir: Path, name: str, text: str) -> None:
+    # renamed into place, so a crash can't leave the file empty
+    tmp = state_dir / f"{name}.tmp"
+    tmp.write_text(text)
+    tmp.replace(state_dir / name)
 
 
 def read_issued(state_dir: Path) -> int:
@@ -41,11 +55,14 @@ def read_issued(state_dir: Path) -> int:
     return int(path.read_text()) if path.exists() else 0
 
 
-def write_issued(state_dir: Path, issued: int) -> None:
-    # renamed into place, so a crash can't leave the file empty
-    tmp = state_dir / "issued.tmp"
-    tmp.write_text(f"{issued}\n")
-    tmp.replace(state_dir / "issued")
+def switched_at(state_dir: Path) -> int | None:
+    try:
+        switch = Switch.model_validate_json((state_dir / "switch").read_text())
+    except OSError, ValueError:
+        # only shown in status, so a missing or corrupt file is ignored
+        return None
+    running = os.path.realpath("/run/current-system")
+    return switch.time if switch.system == running else None
 
 
 def kernel_changed() -> bool:
@@ -148,8 +165,11 @@ async def upgrade(
     if not kernel_changed():
         await lock.acquire()
         await run(switch, "switch", check=True)
+        record = Switch(system=new, time=int(time.time()))
+        write_state(config.state_dir, "switch", record.model_dump_json())
+        logger.info("Switched to %s", new)
         await lock.release()
-        return "switched"
+        return "current"
     if datetime.now().time() not in config.reboot_window:
         if not staged:
             await run(switch, "boot", check=True)
@@ -169,7 +189,11 @@ async def apply(connection: Connection, config: ApplyConfig) -> None:
 
     async def report(result: str, message: str = "") -> None:
         record = Status(
-            result=result, message=message, manifest=manifest, time=int(time.time())
+            result=result,
+            message=message,
+            manifest=manifest,
+            time=int(time.time()),
+            switched=switched_at(config.state_dir),
         )
         await status.put(config.host, record.model_dump_json().encode())
 
@@ -182,7 +206,7 @@ async def apply(connection: Connection, config: ApplyConfig) -> None:
         result = await upgrade(config, manifest, lock, pause is not None, report)
         if result == "paused":
             message = pause
-        write_issued(config.state_dir, manifest.issued)
+        write_state(config.state_dir, "issued", f"{manifest.issued}\n")
         logger.info("%s: %s", result, message or manifest.system)
     except Exception as e:
         message = str(e)

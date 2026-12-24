@@ -20,7 +20,6 @@ COLOURS = {
     "current": "green",
     "applying": "bright_cyan",
     "waiting": "bright_magenta",
-    "switched": "cyan",
     "staged": "yellow",
     "rebooting": "magenta",
     "paused": "blue",
@@ -61,6 +60,8 @@ def describe(
         rev.stylize("yellow")
     stale = time.time() - status.time > STALE
     result = Text(status.result, style=COLOURS.get(status.result, ""))
+    if status.result == "current" and status.switched:
+        result.append(f" (switched {ago(status.switched)})", style="dim")
     pause = paused(host, pauses)
     if pause and status.result != "paused":
         result.append(", paused", style=COLOURS["paused"])
