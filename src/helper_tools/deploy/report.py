@@ -12,14 +12,14 @@ BUSY = ("applying", "waiting")
 POLL_INTERVAL = 10
 
 
-def settled(status: Status | None, issued: int) -> bool:
+def settled(status: Status | None, issued: int, since: int) -> bool:
+    if status is None:
+        return False
+    # failed before it could read or verify a manifest, so it never names one
+    if status.manifest is None:
+        return status.result == "failed" and status.time >= since
     # a run that began before the publish reports the older manifest
-    return (
-        status is not None
-        and status.manifest is not None
-        and status.manifest.issued == issued
-        and status.result not in BUSY
-    )
+    return status.manifest.issued == issued and status.result not in BUSY
 
 
 async def read_statuses(
@@ -38,13 +38,14 @@ async def read_statuses(
 
 
 async def wait_for_hosts(
-    js: JetStreamContext, config: PublishConfig
+    js: JetStreamContext, config: PublishConfig, since: int
 ) -> dict[str, Status | None]:
-    """Each host's status once all have settled, or when the wait runs out."""
+    """Each host's status once all have settled since the publish, or when the
+    wait runs out."""
     deadline = time.monotonic() + config.wait
     while True:
         statuses = await read_statuses(js, sorted(config.systems))
-        done = all(settled(s, config.issued) for s in statuses.values())
+        done = all(settled(s, config.issued, since) for s in statuses.values())
         if done or time.monotonic() > deadline:
             return statuses
         await asyncio.sleep(POLL_INTERVAL)
