@@ -5,11 +5,10 @@ from pydantic import BaseModel, Field
 from pydantic_settings import CliPositionalArg, CliSubCommand, get_subcommand
 
 from .apply import apply
-from .config import ApplyConfig, Connection, PublishConfig, WatchConfig
+from .config import ApplyConfig, Connection, PublishConfig
 from .control import ControlError, pause, resume, show_status, unlock
 from .manifest import ManifestError
 from .publish import PublishError, publish
-from .watch import watch
 
 logger = logging.getLogger(__name__)
 
@@ -23,16 +22,6 @@ class Apply(ApplyConfig):
         except ManifestError as e:
             logger.error(f"Refusing manifest: {e}")
             sys.exit(1)
-
-
-class Watch(WatchConfig):
-    """Start the upgrade unit whenever the host's manifest or pause changes"""
-
-    async def run(self, connection: Connection) -> None:
-        await watch(connection, self)
-        # systemd restarts it, and the start catches up on anything missed meanwhile
-        logger.error("Lost the connection to NATS")
-        sys.exit(1)
 
 
 class Publish(PublishConfig):
@@ -87,7 +76,6 @@ class Deploy(Connection):
     """Upgrade hosts to signed deploy manifests published in NATS"""
 
     apply: CliSubCommand[Apply]
-    watch: CliSubCommand[Watch]
     publish: CliSubCommand[Publish]
     status: CliSubCommand[Status]
     pause: CliSubCommand[Pause]

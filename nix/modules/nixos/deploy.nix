@@ -8,21 +8,18 @@
 let
   inherit (lib) mkOption types mkIf;
   cfg = config.services.helper-tools.deploy;
-  helper-tools = "${flake.packages.${pkgs.stdenv.hostPlatform.system}.default}/bin/helper-tools";
+  bin = "${flake.packages.${pkgs.stdenv.hostPlatform.system}.default}/bin";
   # each subcommand reads its own settings, next to the shared connection
-  environment = command: settings: {
+  environment = settings: {
     PYTHONUNBUFFERED = "1"; # otherwise stdout is delayed
-    HELPER_TOOLS_DEPLOY = builtins.toJSON {
-      inherit (cfg.settings) nats_url seed_file;
-      ${command} = settings;
-    };
+    HELPER_TOOLS_DEPLOY = builtins.toJSON (
+      {
+        inherit (cfg.settings) nats_url seed_file;
+      }
+      // settings
+    );
   };
-  path = [
-    pkgs.dix
-    pkgs.openssh
-    config.nix.package
-    config.systemd.package
-  ];
+  trigger = "/run/deploy-watch/trigger";
 
   # stream and subject names of the buckets, as publish creates them
   buckets = [
@@ -195,53 +192,79 @@ in
 
   config = lib.mkMerge [
     (mkIf cfg.enable {
-      systemd.services = {
-        deploy = {
-          description = "Upgrade to the latest signed deploy manifest";
-          # this unit runs switch-to-configuration, so restarting or stopping it
-          # during a switch would kill the switch
-          restartIfChanged = false;
-          unitConfig.X-StopOnRemoval = false;
-          wants = [ "network-online.target" ];
-          after = [ "network-online.target" ];
-          environment = environment "apply" {
-            inherit (cfg.settings)
-              host
-              signers_file
-              reboot_window
-              lock
-              health_command
-              ;
+      systemd = {
+        services = {
+          deploy = {
+            description = "Upgrade to the latest signed deploy manifest";
+            # this unit runs switch-to-configuration, so restarting or stopping it
+            # during a switch would kill the switch
+            restartIfChanged = false;
+            unitConfig.X-StopOnRemoval = false;
+            wants = [ "network-online.target" ];
+            after = [ "network-online.target" ];
+            environment = environment {
+              apply = {
+                inherit (cfg.settings)
+                  host
+                  signers_file
+                  reboot_window
+                  lock
+                  health_command
+                  ;
+              };
+            };
+            path = [
+              pkgs.dix
+              pkgs.openssh
+              config.nix.package
+              config.systemd.package
+            ];
+            serviceConfig = {
+              Type = "oneshot";
+              ExecStart = "${bin}/helper-tools deploy apply";
+              StateDirectory = "deploy";
+              # oneshot units otherwise never time out; this leaves room to wait for the lock
+              TimeoutStartSec = "2h";
+            };
+            # the watcher starts it right away; this catches missed manifests and staged kernel changes
+            startAt = "hourly";
           };
-          inherit path;
-          serviceConfig = {
-            Type = "oneshot";
-            ExecStart = "${helper-tools} deploy apply";
-            StateDirectory = "deploy";
-            # oneshot units otherwise never time out; this leaves room to wait for the lock
-            TimeoutStartSec = "2h";
+          deploy-watch = {
+            description = "Signal deploy when a new deploy manifest is published";
+            wantedBy = [ "multi-user.target" ];
+            wants = [ "network-online.target" ];
+            after = [ "network-online.target" ];
+            environment = environment {
+              seed_file = "/run/credentials/deploy-watch.service/seed";
+              watch = {
+                inherit (cfg.settings) host;
+                trigger_file = trigger;
+              };
+            };
+            serviceConfig = {
+              ExecStart = "${bin}/helper-tools-deploy-watch";
+              DynamicUser = true;
+              RuntimeDirectory = "deploy-watch";
+              LoadCredential = "seed:${cfg.settings.seed_file}";
+              Restart = "always";
+              RestartSec = "30s";
+            };
           };
-          # the watch starts it right away; this catches missed manifests and staged kernel changes
-          startAt = "hourly";
         };
-        deploy-watch = {
-          description = "Start deploy when a new deploy manifest is published";
-          wantedBy = [ "multi-user.target" ];
-          wants = [ "network-online.target" ];
-          after = [ "network-online.target" ];
-          environment = environment "watch" { inherit (cfg.settings) host; };
-          inherit path;
-          serviceConfig = {
-            ExecStart = "${helper-tools} deploy watch";
-            Restart = "always";
-            RestartSec = "30s";
+        # the watcher can't start units itself, so it writes this file instead
+        paths.deploy-trigger = {
+          description = "Start deploy when the watcher signals a change";
+          wantedBy = [ "paths.target" ];
+          pathConfig = {
+            PathChanged = trigger;
+            Unit = "deploy.service";
           };
         };
-      };
-      systemd.timers.deploy.timerConfig = {
-        RandomizedDelaySec = "5m";
-        # run at next boot if the host was off at the scheduled time
-        Persistent = true;
+        timers.deploy.timerConfig = {
+          RandomizedDelaySec = "5m";
+          # run at next boot if the host was off at the scheduled time
+          Persistent = true;
+        };
       };
     })
     (mkIf cfg.server.enable {

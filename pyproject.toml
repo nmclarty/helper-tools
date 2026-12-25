@@ -13,6 +13,7 @@ dependencies = [
 
 [project.scripts]
 helper-tools = "helper_tools.__main__:main"
+helper-tools-deploy-watch = "helper_tools.deploy.watch:main"
 
 
 [build-system]

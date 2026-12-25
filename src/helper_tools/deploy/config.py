@@ -81,11 +81,6 @@ class ApplyConfig(BaseModel):
         return State(self.state_dir)
 
 
-class WatchConfig(BaseModel):
-    host: str = Field(description="host whose manifest to watch")
-    unit: str = Field(description="unit to start", default="deploy.service")
-
-
 class PublishConfig(BaseModel):
     signing_key_file: Path | None = Field(
         description="ssh private key to sign manifests with", default=None
