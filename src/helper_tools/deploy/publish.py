@@ -1,5 +1,6 @@
 import logging
 import tempfile
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -79,6 +80,7 @@ async def publish(connection: Connection, config: PublishConfig) -> None:
     try:
         js = nc.jetstream()
         manifests = await bucket(js, MANIFESTS)
+        published = int(time.time())
         for host, manifest in signed.items():
             await manifests.put(host, manifest)
             logger.info("Published %s for %s", config.systems[host], host)
@@ -89,7 +91,7 @@ async def publish(connection: Connection, config: PublishConfig) -> None:
         if config.wait:
             logger.info("Waiting up to %ss for hosts to apply", config.wait)
             try:
-                print(render(await wait_for_hosts(js, config)))
+                print(render(await wait_for_hosts(js, config, published)))
             except NatsError as e:
                 # the manifests are out, so this only loses the report
                 logger.warning("Couldn't read host statuses: %s", e)
