@@ -63,6 +63,9 @@ class Reporter:
 
 
 def kernel_changed() -> bool:
+    # a system without its own kernel, like WSL's, never reboots for one
+    if not (PROFILE / "kernel").exists():
+        return False
     return any(
         os.readlink(f"/run/booted-system/{part}") != os.readlink(PROFILE / part)
         for part in KERNEL

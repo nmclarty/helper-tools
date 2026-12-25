@@ -40,12 +40,16 @@ async def read_statuses(
 async def wait_for_hosts(
     js: JetStreamContext, config: PublishConfig, since: int
 ) -> dict[str, Status | None]:
-    """Each host's status once all have settled since the publish, or when the
-    wait runs out."""
+    """Each host's status once all but the background ones have settled since
+    the publish, or when the wait runs out."""
     deadline = time.monotonic() + config.wait
     while True:
         statuses = await read_statuses(js, sorted(config.systems))
-        done = all(settled(s, config.issued, since) for s in statuses.values())
+        done = all(
+            settled(status, config.issued, since)
+            for host, status in statuses.items()
+            if host not in config.background
+        )
         if done or time.monotonic() > deadline:
             return statuses
         await asyncio.sleep(POLL_INTERVAL)
@@ -55,7 +59,9 @@ def cell(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ")
 
 
-def render(statuses: dict[str, Status | None]) -> str:
+def render(statuses: dict[str, Status | None], pending: set[str]) -> str:
+    """The report, where pending hosts are background ones that haven't applied
+    this publish yet."""
     rows = [
         "## Deploy",
         "",
@@ -64,6 +70,9 @@ def render(statuses: dict[str, Status | None]) -> str:
     ]
     details = []
     for host, status in statuses.items():
+        if host in pending:
+            rows.append(f"| {host} | pending | | applies when it's next online |")
+            continue
         if status is None:
             rows.append(f"| {host} | no report | | |")
             continue
