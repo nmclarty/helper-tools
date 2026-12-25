@@ -106,6 +106,10 @@ class PublishConfig(BaseModel):
         description="seconds to wait for hosts to apply, then print a markdown report; 0 skips it",
         default=0,
     )
+    background: list[str] = Field(
+        description="hosts published to but not waited for, such as workstations that may be offline",
+        default=[],
+    )
 
     @model_validator(mode="after")
     def one_signing_key(self) -> Self:

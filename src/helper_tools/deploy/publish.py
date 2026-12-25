@@ -21,7 +21,7 @@ from .config import (
 )
 from .manifest import Manifest
 from .process import run
-from .report import render, wait_for_hosts
+from .report import render, settled, wait_for_hosts
 
 logger = logging.getLogger(__name__)
 
@@ -104,7 +104,13 @@ async def publish(connection: Connection, config: PublishConfig) -> None:
         if config.wait:
             logger.info("Waiting up to %ss for hosts to apply", config.wait)
             try:
-                print(render(await wait_for_hosts(js, config, published)))
+                statuses = await wait_for_hosts(js, config, published)
+                pending = {
+                    host
+                    for host in config.background
+                    if not settled(statuses.get(host), config.issued, published)
+                }
+                print(render(statuses, pending))
             except NatsError as e:
                 # the manifests are out, so this only loses the report
                 logger.warning("Couldn't read host statuses: %s", e)
