@@ -6,13 +6,13 @@ import time
 from nats.aio.client import Client
 from nats.js.errors import BucketNotFoundError, NotFoundError
 from nats.js.kv import KeyValue
-from rich.console import Console
+from rich.console import Console, Group
 from rich.live import Live
 from rich.table import Table
 from rich.text import Text
 
 from .apply import Status
-from .config import ALL, PAUSES, STATUS, Connection
+from .config import ALL, LOCKS, PAUSES, STATUS, Connection
 from .pause import Pause
 
 logger = logging.getLogger(__name__)
@@ -121,6 +121,24 @@ async def read_statuses(nc: Client) -> dict[str, Status]:
     }
 
 
+async def read_locks(nc: Client) -> dict[str, str]:
+    """The host holding each locked group."""
+    try:
+        kv = await nc.jetstream().key_value(LOCKS)
+    except BucketNotFoundError:
+        return {}
+    return {group: holder.decode() for group, holder in (await snapshot(kv)).items()}
+
+
+async def status_view(nc: Client) -> Group:
+    table = status_table(await read_statuses(nc), await read_pauses(nc))
+    locks = [
+        Text(f"{group} locked by {holder}", style=COLOURS["waiting"])
+        for group, holder in sorted((await read_locks(nc)).items())
+    ]
+    return Group(table, *locks)
+
+
 def status_table(statuses: dict[str, Status], pauses: dict[str, Pause]) -> Table:
     # the latest manifest any host has seen, to spot hosts behind it
     newest = max(
@@ -136,8 +154,7 @@ def status_table(statuses: dict[str, Status], pauses: dict[str, Pause]) -> Table
 async def follow_status(nc: Client) -> None:
     with Live(console=console, auto_refresh=False) as live:
         while True:
-            table = status_table(await read_statuses(nc), await read_pauses(nc))
-            live.update(table, refresh=True)
+            live.update(await status_view(nc), refresh=True)
             await asyncio.sleep(FOLLOW_INTERVAL)
 
 
@@ -147,7 +164,7 @@ async def show_status(connection: Connection, follow: bool) -> None:
         if follow:
             await follow_status(nc)
         else:
-            console.print(status_table(await read_statuses(nc), await read_pauses(nc)))
+            console.print(await status_view(nc))
     finally:
         await nc.close()
 
@@ -183,5 +200,19 @@ async def resume(connection: Connection, target: str) -> None:
         logger.info("Resumed %s", target)
         if target != ALL and ALL in current:
             logger.warning("All hosts are still paused")
+    finally:
+        await nc.close()
+
+
+async def unlock(connection: Connection, group: str) -> None:
+    nc = await connection.connect()
+    try:
+        try:
+            kv = await nc.jetstream().key_value(LOCKS)
+            entry = await kv.get(group)
+        except BucketNotFoundError, NotFoundError:
+            raise ControlError(f"{group} isn't locked")
+        await kv.delete(group)
+        logger.info("Unlocked %s, held by %s", group, (entry.value or b"").decode())
     finally:
         await nc.close()

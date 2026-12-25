@@ -134,7 +134,8 @@ async def check_health(before: set[str], command: list[str] | None) -> list[str]
 
 class Lock:
     """Lets one host of a group switch at a time, or does nothing for a host
-    without a group. The bucket's TTL frees a lock its holder never released."""
+    without a group. Locks never expire: a holder that stays unhealthy keeps its
+    group locked until it recovers or `deploy unlock` clears it."""
 
     def __init__(
         self,
@@ -275,7 +276,7 @@ async def upgrade(
 
     await lock.acquire()
     # holding the lock, so other hosts in the group wait for the health checks
-    # (a failed rollback raises, leaving the group locked until the TTL)
+    # (a failed rollback raises, leaving the group locked)
     result = await switch_to(config, new, old, attempts)
     await lock.release()
     return result

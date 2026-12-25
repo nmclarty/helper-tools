@@ -6,7 +6,7 @@ from pydantic_settings import CliPositionalArg, CliSubCommand, get_subcommand
 
 from .apply import apply
 from .config import ApplyConfig, Connection, PublishConfig, WatchConfig
-from .control import ControlError, pause, resume, show_status
+from .control import ControlError, pause, resume, show_status, unlock
 from .manifest import ManifestError
 from .publish import PublishError, publish
 from .watch import watch
@@ -74,6 +74,15 @@ class Resume(BaseModel):
         await resume(connection, self.target)
 
 
+class Unlock(BaseModel):
+    """Free a lock group whose holder stays unhealthy, letting the rest upgrade"""
+
+    group: CliPositionalArg[str] = Field(description="lock group to free, such as k3s")
+
+    async def run(self, connection: Connection) -> None:
+        await unlock(connection, self.group)
+
+
 class Deploy(Connection):
     """Upgrade hosts to signed deploy manifests published in NATS"""
 
@@ -83,6 +92,7 @@ class Deploy(Connection):
     status: CliSubCommand[Status]
     pause: CliSubCommand[Pause]
     resume: CliSubCommand[Resume]
+    unlock: CliSubCommand[Unlock]
 
     async def cli_cmd(self) -> None:
         try:
