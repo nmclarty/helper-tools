@@ -12,7 +12,6 @@ from nats.js.errors import BucketNotFoundError
 from nats.js.kv import KeyValue
 
 from .config import (
-    LOCK_TTL,
     LOCKS,
     MANIFESTS,
     PAUSES,
@@ -31,12 +30,21 @@ class PublishError(Exception):
     """The systems can't be published."""
 
 
-async def bucket(js: JetStreamContext, name: str, ttl: float | None = None) -> KeyValue:
+async def bucket(js: JetStreamContext, name: str) -> KeyValue:
     try:
         return await js.key_value(name)
     except BucketNotFoundError:
         # hosts may only read keys with direct gets
-        return await js.create_key_value(bucket=name, ttl=ttl, direct=True)
+        return await js.create_key_value(bucket=name, direct=True)
+
+
+async def drop_lock_ttl(js: JetStreamContext) -> None:
+    """Stop locks expiring, in a bucket made when they had a TTL, so an unhealthy
+    holder keeps its group locked."""
+    info = await js.stream_info(f"KV_{LOCKS}")
+    if info.config.max_age:
+        await js.update_stream(info.config, max_age=0)
+        logger.info("Removed the lock bucket's TTL")
 
 
 async def check_substituter(substituter: str, systems: list[str]) -> None:
@@ -86,8 +94,13 @@ async def publish(connection: Connection, config: PublishConfig) -> None:
             logger.info("Published %s for %s", config.systems[host], host)
         # after the manifests, so a server not yet allowing these still gets them out
         await bucket(js, STATUS)
-        await bucket(js, LOCKS, ttl=LOCK_TTL)
+        await bucket(js, LOCKS)
         await bucket(js, PAUSES)
+        try:
+            await drop_lock_ttl(js)
+        except NatsError as e:
+            # a server that doesn't allow this yet gets it on a later publish
+            logger.warning("Couldn't remove the lock bucket's TTL: %s", e)
         if config.wait:
             logger.info("Waiting up to %ss for hosts to apply", config.wait)
             try:

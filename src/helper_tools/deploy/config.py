@@ -13,8 +13,6 @@ MANIFESTS = "deploy"
 STATUS = "deploy-status"
 LOCKS = "deploy-lock"
 PAUSES = "deploy-pause"
-# a host that dies holding a lock only blocks its group this long
-LOCK_TTL = 30 * 60
 # the pause key that covers every host
 ALL = "all"
 

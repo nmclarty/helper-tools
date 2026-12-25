@@ -67,11 +67,18 @@ let
     "$JS.API.CONSUMER.DELETE.KV_${bucket}.*"
     "$JS.FC.KV_${bucket}.>"
   ];
-  # sees status and pauses hosts, but can't change what they run
+  # sees status, pauses hosts and frees locks, but can't change what they run
   operatorUser = key: {
     nkey = key;
     permissions = {
-      publish = readBucket "deploy-status" ++ readBucket "deploy-pause" ++ [ "$KV.deploy-pause.>" ];
+      publish =
+        readBucket "deploy-status"
+        ++ readBucket "deploy-pause"
+        ++ readBucket "deploy-lock"
+        ++ [
+          "$KV.deploy-pause.>"
+          "$KV.deploy-lock.>"
+        ];
       subscribe = [ "_INBOX.>" ];
     };
   };
@@ -81,6 +88,8 @@ let
       publish = [
         "$KV.deploy.>"
         "$JS.API.DIRECT.GET.KV_deploy-status.>"
+        # to remove the TTL that lock buckets used to be created with
+        "$JS.API.STREAM.UPDATE.KV_deploy-lock"
       ]
       ++ lib.concatMap (bucket: [
         "$JS.API.STREAM.CREATE.KV_${bucket}"
