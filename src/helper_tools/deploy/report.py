@@ -9,6 +9,8 @@ from .config import STATUS, PublishConfig
 
 # results a host reports while it's still working on a manifest
 BUSY = ("applying", "waiting")
+# results a host reports when it couldn't apply a manifest
+FAILED = ("failed", "rolled-back", "gave-up")
 POLL_INTERVAL = 10
 
 

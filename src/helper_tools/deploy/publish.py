@@ -21,13 +21,13 @@ from .config import (
 )
 from .manifest import Manifest
 from .process import run
-from .report import render, settled, wait_for_hosts
+from .report import FAILED, render, settled, wait_for_hosts
 
 logger = logging.getLogger(__name__)
 
 
 class PublishError(Exception):
-    """The systems can't be published."""
+    """The systems can't be published, or a host couldn't apply its one."""
 
 
 async def bucket(js: JetStreamContext, name: str) -> KeyValue:
@@ -60,9 +60,6 @@ async def check_substituter(substituter: str, systems: list[str]) -> None:
 
 @contextmanager
 def signing_key(config: PublishConfig) -> Iterator[Path]:
-    if config.signing_key_file is not None:
-        yield config.signing_key_file
-        return
     # ssh-keygen only signs with a key file, and refuses one without a final newline
     with tempfile.NamedTemporaryFile("w") as key:
         key.write(config.signing_key.get_secret_value().rstrip("\n") + "\n")
@@ -105,14 +102,18 @@ async def publish(connection: Connection, config: PublishConfig) -> None:
             logger.info("Waiting up to %ss for hosts to apply", config.wait)
             try:
                 statuses = await wait_for_hosts(js, config, published)
-                pending = {
-                    host
-                    for host in config.background
-                    if not settled(statuses.get(host), config.issued, published)
-                }
-                print(render(statuses, pending))
             except NatsError as e:
                 # the manifests are out, so this only loses the report
                 logger.warning("Couldn't read host statuses: %s", e)
+                return
+            done = {
+                host: status.result
+                for host, status in statuses.items()
+                if status and settled(status, config.issued, published)
+            }
+            print(render(statuses, pending=set(config.background) - done.keys()))
+            failed = [host for host, result in done.items() if result in FAILED]
+            if failed:
+                raise PublishError(f"couldn't apply on {', '.join(failed)}")
     finally:
         await nc.close()

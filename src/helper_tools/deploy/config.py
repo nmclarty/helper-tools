@@ -87,12 +87,7 @@ class WatchConfig(BaseModel):
 
 
 class PublishConfig(BaseModel):
-    signing_key_file: Path | None = Field(
-        description="ssh private key to sign manifests with", default=None
-    )
-    signing_key: SecretStr | None = Field(
-        description="ssh private key, instead of signing_key_file", default=None
-    )
+    signing_key: SecretStr = Field(description="ssh private key to sign manifests with")
     substituter: str | None = Field(
         description="store that must hold every system before any is published",
         default=None,
@@ -103,16 +98,10 @@ class PublishConfig(BaseModel):
     )
     systems: dict[str, str] = Field(description="system store path of each host")
     wait: int = Field(
-        description="seconds to wait for hosts to apply, then print a markdown report; 0 skips it",
+        description="seconds to wait for hosts to apply, then print a markdown report and fail if any couldn't; 0 skips it",
         default=0,
     )
     background: list[str] = Field(
         description="hosts published to but not waited for, such as workstations that may be offline",
         default=[],
     )
-
-    @model_validator(mode="after")
-    def one_signing_key(self) -> Self:
-        if (self.signing_key is None) == (self.signing_key_file is None):
-            raise ValueError("set one of signing_key and signing_key_file")
-        return self
