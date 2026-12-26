@@ -21,13 +21,13 @@ from .config import (
 )
 from .manifest import Manifest
 from .process import run
-from .report import FAILED, render, settled, wait_for_hosts
+from .report import render, unapplied, wait_for_hosts
 
 logger = logging.getLogger(__name__)
 
 
 class PublishError(Exception):
-    """The systems can't be published, or a host couldn't apply its one."""
+    """The systems can't be published, or a host didn't apply its one."""
 
 
 async def bucket(js: JetStreamContext, name: str) -> KeyValue:
@@ -103,17 +103,11 @@ async def publish(connection: Connection, config: PublishConfig) -> None:
             try:
                 statuses = await wait_for_hosts(js, config, published)
             except NatsError as e:
-                # the manifests are out, so this only loses the report
-                logger.warning("Couldn't read host statuses: %s", e)
-                return
-            done = {
-                host: status.result
-                for host, status in statuses.items()
-                if status and settled(status, config.issued, published)
-            }
-            print(render(statuses, pending=set(config.background) - done.keys()))
-            failed = [host for host, result in done.items() if result in FAILED]
-            if failed:
-                raise PublishError(f"couldn't apply on {', '.join(failed)}")
+                raise PublishError(
+                    f"published, but couldn't read host statuses: {e}"
+                ) from e
+            print(render(statuses, config))
+            if hosts := unapplied(statuses, config.background):
+                raise PublishError(f"didn't apply on {', '.join(hosts)}")
     finally:
         await nc.close()

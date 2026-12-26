@@ -8,13 +8,13 @@ from pathlib import Path
 from nats.js import JetStreamContext
 from nats.js.errors import KeyWrongLastSequenceError, NotFoundError
 from nats.js.kv import KeyValue
-from pydantic import BaseModel
 
 from .config import LOCKS, MANIFESTS, STATUS, ApplyConfig, Connection, LockConfig
 from .manifest import Manifest
 from .pause import find_pause
 from .process import run
 from .state import Attempts
+from .status import Result, Status
 
 logger = logging.getLogger(__name__)
 
@@ -29,17 +29,6 @@ HEALTH_DELAYS = (15, 30, 60, 120)
 SWITCHED = (0, 4)
 
 
-class Status(BaseModel):
-    result: str
-    message: str = ""
-    manifest: Manifest | None
-    time: int
-    # when the agent switched to the running system, if it did
-    switched: int | None = None
-    # dix's diff from the running system to the manifest's
-    changes: str = ""
-
-
 class Reporter:
     """Writes this host's status; the manifest is set once it's verified, and
     the changes once its closure is fetched."""
@@ -50,7 +39,7 @@ class Reporter:
         self.manifest: Manifest | None = None
         self.changes = ""
 
-    async def __call__(self, result: str, message: str = "") -> None:
+    async def __call__(self, result: Result, message: str = "") -> None:
         status = Status(
             result=result,
             message=message,
@@ -180,11 +169,11 @@ class Lock:
             if entry and entry.value != holder:
                 holder = entry.value
                 logger.info("Waiting for %s to finish upgrading", holder.decode())
-                await self.report("waiting", f"waiting for {holder.decode()}")
+                await self.report(Result.WAITING, f"waiting for {holder.decode()}")
             await asyncio.sleep(LOCK_RETRY)
         # otherwise the status still names the host that held the lock
         if holder:
-            await self.report("applying")
+            await self.report(Result.APPLYING)
 
     async def release(self) -> None:
         """Release the lock once this host is healthy, if it holds it."""
@@ -222,7 +211,7 @@ async def switch_to(config: ApplyConfig, new: str, old: str, attempts: Attempts)
     if not problems:
         config.state.record_switch(new)
         logger.info("Switched to %s", new)
-        return "current", ""
+        return Result.CURRENT, ""
 
     logger.error("Rolling back to %s: %s", old, ", ".join(problems))
     # recorded first, so a failed rollback still backs off
@@ -237,18 +226,18 @@ async def switch_to(config: ApplyConfig, new: str, old: str, attempts: Attempts)
 
 async def reboot_into(
     config: ApplyConfig, new: str, lock: Lock, already_staged: bool
-) -> tuple[str, str]:
+) -> tuple[Result, str]:
     """Reboot inside the reboot window, otherwise stage the next boot."""
     switch = f"{new}/bin/switch-to-configuration"
     if datetime.now().time() not in config.reboot_window:
         if not already_staged:
             await run(switch, "boot", check=True)
-        return "staged", ""
+        return Result.STAGED, ""
     # released by the run after the reboot, once the host is healthy
     await lock.acquire()
     await run(switch, "boot", check=True)
     await run("shutdown", "-r", "+1", check=True)
-    return "rebooting", ""
+    return Result.REBOOTING, ""
 
 
 async def upgrade(
@@ -257,19 +246,19 @@ async def upgrade(
     lock: Lock,
     pause: str | None,
     report: Reporter,
-) -> tuple[str, str]:
+) -> tuple[Result, str]:
     new = manifest.system
     old = os.path.realpath("/run/current-system")
     if new == old:
         # a host that rebooted into this system still holds the lock
         await lock.release()
-        return "current", ""
+        return Result.CURRENT, ""
     if pause:
-        return "paused", pause
+        return Result.PAUSED, pause
     attempts = config.state.attempts(manifest.issued)
     if attempts.gave_up or attempts.waiting():
         return attempts.describe()
-    await report("applying")
+    await report(Result.APPLYING)
 
     already_staged = new == os.path.realpath(PROFILE)
     await set_profile(new)
@@ -289,7 +278,7 @@ async def apply(connection: Connection, config: ApplyConfig) -> None:
     nc = await connection.connect()
     js = nc.jetstream()
     report = Reporter(await js.key_value(STATUS), config)
-    result, message = "failed", ""
+    result, message = Result.FAILED, ""
     try:
         entry = await (await js.key_value(MANIFESTS)).get(config.host)
         manifest = await Manifest.verify(entry.value or b"", config.signers_file)

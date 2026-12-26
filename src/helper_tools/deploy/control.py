@@ -11,23 +11,24 @@ from rich.live import Live
 from rich.table import Table
 from rich.text import Text
 
-from .apply import Status
 from .config import ALL, LOCKS, PAUSES, STATUS, Connection
 from .pause import Pause
+from .status import Result, Status
 
 logger = logging.getLogger(__name__)
 console = Console(highlight=False)
 
 COLOURS = {
-    "current": "green",
-    "applying": "bright_cyan",
-    "waiting": "bright_magenta",
-    "staged": "yellow",
-    "rebooting": "magenta",
-    "paused": "blue",
-    "rolled-back": "dark_orange",
-    "gave-up": "red",
-    "failed": "red",
+    Result.PENDING: "yellow",
+    Result.APPLYING: "bright_cyan",
+    Result.WAITING: "bright_magenta",
+    Result.PAUSED: "blue",
+    Result.STAGED: "yellow",
+    Result.REBOOTING: "magenta",
+    Result.CURRENT: "green",
+    Result.ROLLED_BACK: "dark_orange",
+    Result.GAVE_UP: "red",
+    Result.FAILED: "red",
 }
 # hosts apply hourly, so a report older than this means the agent isn't running
 STALE = 2 * 60 * 60
@@ -50,7 +51,7 @@ def pause_text(host: str, pauses: dict[str, Pause]) -> Text | None:
     for key in (host, ALL):
         if pause := pauses.get(key):
             text = pause.describe(key, since=ago(pause.time))
-            return Text(text, style=COLOURS["paused"])
+            return Text(text, style=COLOURS[Result.PAUSED])
     return None
 
 
@@ -62,19 +63,22 @@ def status_row(
     if manifest and manifest.issued < newest:
         rev.stylize("yellow")
     stale = time.time() - status.time > STALE
-    result = Text(status.result, style=COLOURS.get(status.result, ""))
-    if status.result == "current" and status.switched:
-        result.append(f" (switched {ago(status.switched)})", style="dim")
+    result = status.for_manifest(newest).result
+    label = Text(result, style=COLOURS[result])
+    if result is Result.PENDING:
+        label.append(f" (was {status.result})", style="dim")
+    if result is Result.CURRENT and status.switched:
+        label.append(f" (switched {ago(status.switched)})", style="dim")
     pause = pause_text(host, pauses)
-    if pause and status.result != "paused":
-        result.append(", paused", style=COLOURS["paused"])
+    if pause and result is not Result.PAUSED:
+        label.append(", paused", style=COLOURS[Result.PAUSED])
     # a paused result's message only repeats the pause
     lines = [Text(status.message)] if status.message else []
     if pause:
-        lines = [pause] if status.result == "paused" else [*lines, pause]
+        lines = [pause] if status.result is Result.PAUSED else [*lines, pause]
     return [
         Text(host),
-        result,
+        label,
         rev,
         Text(ago(status.time), style="red" if stale else ""),
         Text("\n").join(lines),
@@ -133,7 +137,7 @@ async def read_locks(nc: Client) -> dict[str, str]:
 async def status_view(nc: Client) -> Group:
     table = status_table(await read_statuses(nc), await read_pauses(nc))
     locks = [
-        Text(f"{group} locked by {holder}", style=COLOURS["waiting"])
+        Text(f"{group} locked by {holder}", style=COLOURS[Result.WAITING])
         for group, holder in sorted((await read_locks(nc)).items())
     ]
     return Group(table, *locks)

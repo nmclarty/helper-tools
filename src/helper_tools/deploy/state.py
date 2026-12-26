@@ -5,6 +5,8 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from .status import Result
+
 # hours before retrying a manifest that was rolled back; after these, give up on it
 RETRY_HOURS = (1, 2, 4)
 
@@ -41,12 +43,12 @@ class Attempts(BaseModel):
             problems=problems,
         )
 
-    def describe(self) -> tuple[str, str]:
+    def describe(self) -> tuple[Result, str]:
         problems = ", ".join(self.problems)
         if self.gave_up:
-            return "gave-up", f"{problems}; tried {self.count} times"
+            return Result.GAVE_UP, f"{problems}; tried {self.count} times"
         retry = datetime.fromtimestamp(self.retry_at()).strftime("%H:%M")
-        return "rolled-back", f"{problems}; retrying after {retry}"
+        return Result.ROLLED_BACK, f"{problems}; retrying after {retry}"
 
 
 class State:
