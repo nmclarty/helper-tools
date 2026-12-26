@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 PROFILE = Path("/nix/var/nix/profiles/system")
 KERNEL = ("initrd", "kernel", "kernel-modules")
-LOCK_RETRY = 30
+LOCK_RETRY = 5
 READY_TIMEOUT = 600
 READY_RETRY = 10
 # seconds between health checks after a switch, so restarting units can settle
