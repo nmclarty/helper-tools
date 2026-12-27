@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import os
 import time
 from datetime import datetime
 from pathlib import Path
@@ -13,13 +12,23 @@ from .config import LOCKS, MANIFESTS, STATUS, ApplyConfig, Connection, LockConfi
 from .manifest import Manifest
 from .pause import find_pause
 from .process import run
-from .state import Attempts
 from .status import Result, Status
+from .system import (
+    Action,
+    fetch,
+    has_kernel,
+    next_action,
+    reboot_needed,
+    running_system,
+    set_boot_default,
+    set_profile,
+    switch_inhibited,
+)
 
 logger = logging.getLogger(__name__)
 
-PROFILE = Path("/nix/var/nix/profiles/system")
-KERNEL = ("initrd", "kernel", "kernel-modules")
+# exists while a shutdown is scheduled
+SCHEDULED = Path("/run/systemd/shutdown/scheduled")
 LOCK_RETRY = 5
 READY_TIMEOUT = 600
 READY_RETRY = 10
@@ -49,37 +58,6 @@ class Reporter:
             changes=self.changes,
         )
         await self.kv.put(self.config.host, status.model_dump_json().encode())
-
-
-def kernel_changed() -> bool:
-    # a system without its own kernel, like WSL's, never reboots for one
-    if not (PROFILE / "kernel").exists():
-        return False
-    return any(
-        os.readlink(f"/run/booted-system/{part}") != os.readlink(PROFILE / part)
-        for part in KERNEL
-    )
-
-
-async def set_profile(system: str) -> None:
-    """Point the system profile at a system, reusing its generation if it still
-    has one, since every generation is another boot entry."""
-    if os.path.realpath(PROFILE) == system:
-        return
-    for link in PROFILE.parent.glob(f"{PROFILE.name}-*-link"):
-        if os.path.realpath(link) == system:
-            number = link.name.split("-")[1]
-            await run(
-                "nix-env",
-                "--profile",
-                str(PROFILE),
-                "--switch-generation",
-                number,
-                check=True,
-            )
-            return
-    # fetches the closure, which needs no lock
-    await run("nix-env", "--profile", str(PROFILE), "--set", system, check=True)
 
 
 async def closure_changes(old: str, new: str) -> str:
@@ -175,103 +153,148 @@ class Lock:
         if holder:
             await self.report(Result.APPLYING)
 
-    async def release(self) -> None:
-        """Release the lock once this host is healthy, if it holds it."""
+    async def release(self, wait: bool = True) -> None:
+        """Release the lock if this host holds it and is ready, waiting until it is
+        unless told not to."""
         if self.kv is None:
             return
         entry = await self.entry()
         if not entry or entry.value != self.host:
             return
-        await self.wait_ready()
-        # only this revision, so an expired lock another host took stays theirs
+        if wait:
+            await self.wait_ready()
+        elif not await self.ready():
+            return
+        # only this revision, so a lock another host took after an unlock stays theirs
         await self.kv.delete(self.config.group, last=entry.revision)
 
+    async def ready(self) -> bool:
+        if self.config is None or self.config.ready_command is None:
+            return True
+        return (await run(*self.config.ready_command)).returncode == 0
+
     async def wait_ready(self) -> None:
-        command = self.config.ready_command
-        if command is None:
-            return
         deadline = time.monotonic() + READY_TIMEOUT
-        while (await run(*command)).returncode != 0:
+        while not await self.ready():
             if time.monotonic() > deadline:
-                raise TimeoutError(
-                    f"not ready after {READY_TIMEOUT}s: {' '.join(command)}"
-                )
+                raise TimeoutError(f"not ready after {READY_TIMEOUT}s")
             await asyncio.sleep(READY_RETRY)
 
 
-async def switch_to(config: ApplyConfig, new: str, old: str, attempts: Attempts):
-    """Switch, and switch back if the host is unhealthy afterwards."""
-    before = await failed_units()
-    code = (await run(f"{new}/bin/switch-to-configuration", "switch")).returncode
-    # the health checks give failed units time to recover
-    if code in SWITCHED:
-        problems = await check_health(before, config.health_command)
-    else:
-        problems = [f"switch-to-configuration exited {code}"]
-    if not problems:
-        config.state.record_switch(new)
-        logger.info("Switched to %s", new)
-        return Result.CURRENT, ""
+class Upgrade:
+    """One attempt to get this host running a manifest's system."""
 
-    logger.error("Rolling back to %s: %s", old, ", ".join(problems))
-    # recorded first, so a failed rollback still backs off
-    attempts = attempts.failed(problems)
-    config.state.record_attempts(attempts)
-    await set_profile(old)
-    rollback = await run(f"{old}/bin/switch-to-configuration", "switch")
-    if rollback.returncode not in SWITCHED:
-        rollback.check_returncode()
-    return attempts.describe()
+    def __init__(
+        self,
+        js: JetStreamContext,
+        config: ApplyConfig,
+        manifest: Manifest,
+        lock: Lock,
+        report: Reporter,
+    ) -> None:
+        self.js = js
+        self.config = config
+        self.state = config.state
+        self.new = manifest.system
+        self.attempts = self.state.attempts(manifest.issued)
+        self.lock = lock
+        self.report = report
 
+    async def run(self) -> tuple[Result, str]:
+        # switching now could be cut off by the reboot
+        if SCHEDULED.exists():
+            return Result.REBOOTING, ""
+        running = running_system()
+        # an earlier run may have kept it, to reboot or because the host wasn't ready
+        await self.lock.release(wait=running == self.new)
+        if pause := await find_pause(self.js, self.config.host):
+            return self.paused(pause)
+        if running != self.new:
+            if self.attempts.gave_up or self.attempts.waiting():
+                return self.attempts.describe()
+            await self.report(Result.APPLYING)
+            # needs no lock, and could take a while
+            await fetch(self.new)
+            self.report.changes = await closure_changes(running, self.new)
 
-async def reboot_into(
-    config: ApplyConfig, new: str, lock: Lock, already_staged: bool
-) -> tuple[Result, str]:
-    """Reboot inside the reboot window, otherwise stage the next boot."""
-    switch = f"{new}/bin/switch-to-configuration"
-    if datetime.now().time() not in config.reboot_window:
-        if not already_staged:
-            await run(switch, "boot", check=True)
-        return Result.STAGED, ""
-    # released by the run after the reboot, once the host is healthy
-    await lock.acquire()
-    await run(switch, "boot", check=True)
-    await run("shutdown", "-r", "+1", check=True)
-    return Result.REBOOTING, ""
+        action = self.next_action()
+        if action in (Action.SWITCH, Action.REBOOT):
+            await self.lock.acquire()
+            # either could have changed while waiting for the lock
+            if pause := await find_pause(self.js, self.config.host):
+                await self.lock.release(wait=False)
+                return self.paused(pause)
+            action = self.next_action()
+        # holding the lock, so other hosts in the group wait for the health checks
+        # (a failed rollback raises, leaving the group locked)
+        if action is Action.SWITCH:
+            if not await self.switch():
+                await self.lock.release()
+                return self.attempts.describe()
+            action = self.next_action()
+        if action is Action.REBOOT:
+            await self.reboot()
+            return Result.REBOOTING, ""
 
+        await set_boot_default(self.new)
+        await self.lock.release()
+        if action is Action.STAGE:
+            return Result.STAGED, ""
+        return self.current()
 
-async def upgrade(
-    config: ApplyConfig,
-    manifest: Manifest,
-    lock: Lock,
-    pause: str | None,
-    report: Reporter,
-) -> tuple[Result, str]:
-    new = manifest.system
-    old = os.path.realpath("/run/current-system")
-    if new == old:
-        # a host that rebooted into this system still holds the lock
-        await lock.release()
-        return Result.CURRENT, ""
-    if pause:
+    def next_action(self) -> Action:
+        new = Path(self.new)
+        in_window = datetime.now().time() in self.config.reboot_window
+        return next_action(
+            running=running_system() == self.new,
+            inhibited=switch_inhibited(new),
+            reboot_needed=reboot_needed(new),
+            may_reboot=in_window and has_kernel(new),
+        )
+
+    def current(self) -> tuple[Result, str]:
+        needed = reboot_needed(Path(self.new))
+        return Result.CURRENT, "reboot needed" if needed else ""
+
+    def paused(self, pause: str) -> tuple[Result, str]:
+        # a pause only holds back the reboot, if there is one
+        if running_system() == self.new:
+            return self.current()
         return Result.PAUSED, pause
-    attempts = config.state.attempts(manifest.issued)
-    if attempts.gave_up or attempts.waiting():
-        return attempts.describe()
-    await report(Result.APPLYING)
 
-    already_staged = new == os.path.realpath(PROFILE)
-    await set_profile(new)
-    report.changes = await closure_changes(old, new)
-    if kernel_changed():
-        return await reboot_into(config, new, lock, already_staged)
+    async def switch(self) -> bool:
+        """Switch, or switch back if the host is unhealthy afterwards."""
+        old = running_system()
+        before = await failed_units()
+        await set_profile(self.new)
+        switch = await run(f"{self.new}/bin/switch-to-configuration", "switch")
+        # the health checks give failed units time to recover
+        if switch.returncode in SWITCHED:
+            problems = await check_health(before, self.config.health_command)
+        else:
+            problems = [f"switch-to-configuration exited {switch.returncode}"]
+        if not problems:
+            self.state.record_switch(self.new)
+            logger.info("Switched to %s", self.new)
+            return True
 
-    await lock.acquire()
-    # holding the lock, so other hosts in the group wait for the health checks
-    # (a failed rollback raises, leaving the group locked)
-    result = await switch_to(config, new, old, attempts)
-    await lock.release()
-    return result
+        logger.error("Rolling back to %s: %s", old, ", ".join(problems))
+        # recorded first, so a failed rollback still backs off
+        self.attempts = self.attempts.failed(problems)
+        self.state.record_attempts(self.attempts)
+        await set_profile(old)
+        rollback = await run(f"{old}/bin/switch-to-configuration", "switch")
+        if rollback.returncode not in SWITCHED:
+            rollback.check_returncode()
+        return False
+
+    async def reboot(self) -> None:
+        """Reboot into the new system. The lock is kept until a run after the
+        reboot finds the host ready."""
+        await set_profile(self.new)
+        # even if it's already the default, in case installing it failed before
+        await run(f"{self.new}/bin/switch-to-configuration", "boot", check=True)
+        await run("shutdown", "-r", "+1", check=True)
 
 
 async def apply(connection: Connection, config: ApplyConfig) -> None:
@@ -284,9 +307,8 @@ async def apply(connection: Connection, config: ApplyConfig) -> None:
         manifest = await Manifest.verify(entry.value or b"", config.signers_file)
         report.manifest = manifest
         manifest.check(config.host, config.state.last_issued())
-        pause = await find_pause(js, config.host)
         lock = await Lock.open(js, config, report)
-        result, message = await upgrade(config, manifest, lock, pause, report)
+        result, message = await Upgrade(js, config, manifest, lock, report).run()
         config.state.record_issued(manifest.issued)
         logger.info("%s: %s", result, message or manifest.system)
     except Exception as e:

@@ -41,12 +41,8 @@ class Connection(BaseModel):
 
 
 class RebootWindow(BaseModel):
-    start: time = Field(
-        description="earliest time to reboot for a kernel change", default=time(4)
-    )
-    end: time = Field(
-        description="latest time to reboot for a kernel change", default=time(8)
-    )
+    start: time = Field(description="earliest time to reboot", default=time(4))
+    end: time = Field(description="latest time to reboot", default=time(8))
 
     def __contains__(self, moment: time) -> bool:
         return self.start <= moment < self.end

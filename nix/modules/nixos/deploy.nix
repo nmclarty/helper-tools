@@ -125,12 +125,12 @@ in
         start = mkOption {
           type = types.str;
           default = "04:00";
-          description = "Earliest time (HH:MM) to reboot for a kernel change.";
+          description = "Earliest time (HH:MM) to reboot.";
         };
         end = mkOption {
           type = types.str;
           default = "08:00";
-          description = "Latest time (HH:MM) to reboot for a kernel change.";
+          description = "Latest time (HH:MM) to reboot.";
         };
       };
       health_command = mkOption {
@@ -221,7 +221,7 @@ in
             # oneshot units otherwise never time out; this leaves room to wait for the lock
             TimeoutStartSec = "2h";
           };
-          # the watch starts it right away; this catches missed manifests and staged kernel changes
+          # the watch starts it right away; this catches missed manifests, and reboots in the window
           startAt = "hourly";
         };
         deploy-watch = {
