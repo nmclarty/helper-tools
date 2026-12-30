@@ -7,6 +7,7 @@ from nats.js import JetStreamContext
 from nats.js.errors import NotFoundError
 
 from .config import STATUS, PublishConfig
+from .pause import find_pause
 from .status import Result, Status
 
 logger = logging.getLogger(__name__)
@@ -24,10 +25,15 @@ async def read_statuses(
         try:
             entry = await kv.get(host)
         except NotFoundError:
-            statuses[host] = Status(result=Result.PENDING, manifest=None, time=0)
-            continue
-        status = Status.model_validate_json(entry.value or b"")
-        statuses[host] = status.for_manifest(config.issued, since)
+            status = Status(result=Result.PENDING, manifest=None, time=0)
+        else:
+            reported = Status.model_validate_json(entry.value or b"")
+            status = reported.for_manifest(config.issued, since)
+        # a paused host that's offline can't report the pause itself
+        if status.result is Result.PENDING and (pause := await find_pause(js, host)):
+            status.result = Result.PAUSED
+            status.message = pause
+        statuses[host] = status
     return statuses
 
 

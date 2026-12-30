@@ -88,6 +88,7 @@ let
       publish = [
         "$KV.deploy.>"
         "$JS.API.DIRECT.GET.KV_deploy-status.>"
+        "$JS.API.DIRECT.GET.KV_deploy-pause.>"
         # to remove the TTL that lock buckets used to be created with
         "$JS.API.STREAM.UPDATE.KV_deploy-lock"
       ]
